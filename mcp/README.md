@@ -1,6 +1,141 @@
-# CloudCookie MCP Server (`cloudcookie-mcp`)
+## CloudCookie MCP Server (`cloudcookie-mcp`)
 
-`cloudcookie-mcp` is a standalone, zero-dependency Go binary that acts as a **CloudCookie Protocol v1** read-only client and exposes an **MCP (Model Context Protocol)** server over `stdio`. It lets AI agents fetch decrypted browser cookies for any website on demand so they can authenticate `curl` requests, Firecrawl scrapes, or headless browsers (Playwright / Puppeteer / CDP) using the user's real session cookies.
+`cloudcookie-mcp` is a standalone, zero-dependency Go binary that acts as a **CloudCookie Protocol v1** read-only client and exposes an **MCP (Model Context Protocol)** server over `http` or `stdio`. It lets AI agents fetch decrypted browser cookies for any website on demand so they can authenticate `curl` requests, Firecrawl scrapes, or headless browsers (Playwright / Puppeteer / CDP) using the user's real session cookies. It also gives AI agents access to the user's browser bookmarks.
+
+- [CloudCookie MCP Server (`cloudcookie-mcp`)](#cloudcookie-mcp-server-cloudcookie-mcp)
+- [Deployment Examples](#deployment-examples)
+  - [Docker compose + Static Bearer Token (Recommended)](#docker-compose--static-bearer-token-recommended)
+  - [Directly run + static Bearer Token](#directly-run--static-bearer-token)
+  - [Built-in OAuth 2.1 Server](#built-in-oauth-21-server)
+  - [External OAuth / OIDC Provider (JWKS)](#external-oauth--oidc-provider-jwks)
+- [MCP Client Configuration Examples](#mcp-client-configuration-examples)
+  - [Hermes (http)](#hermes-http)
+  - [stdio](#stdio)
+- [Features](#features)
+- [Build](#build)
+- [Configuration](#configuration)
+- [MCP Protocol Specification](#mcp-protocol-specification)
+  - [Tools](#tools)
+    - [1. `list_slots`](#1-list_slots)
+    - [2. `list_domains`](#2-list_domains)
+    - [3. `get_cookies`](#3-get_cookies)
+    - [4. `get_slot_meta`](#4-get_slot_meta)
+    - [5. `get_bookmarks`](#5-get_bookmarks)
+  - [Resources](#resources)
+
+## Deployment Examples
+
+### Docker compose + Static Bearer Token (Recommended)
+
+Docker `compose.yaml` with Traefik reverse proxy labels:
+
+```yaml
+services:
+  cloudcookie:
+    image: ghcr.io/sagan/cloudcookie-mcp:latest
+    container_name: cloudcookie-mcp
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6777:6777"
+    env_file:
+      - ./.env
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.${COMPOSE_PROJECT_NAME}.rule=Host(`${DOMAIN:-cloudcookie.example.com}`)"
+      - "traefik.http.routers.${COMPOSE_PROJECT_NAME}.entrypoints=websecure"
+      - "traefik.http.routers.${COMPOSE_PROJECT_NAME}.tls=true"
+      - "traefik.http.services.${COMPOSE_PROJECT_NAME}.loadbalancer.server.port=6777"
+```
+
+`.env` :
+
+```sh
+DOMAIN=cookie-mcp.example.com
+CLOUDCOOKIE_SERVER_URL=https://cloudcookie.sagan.me
+CLOUDCOOKIE_E2E_KEY=<64-char-hex-root-key>
+CLOUDCOOKIE_MCP_TRANSPORT=http
+CLOUDCOOKIE_MCP_PUBLIC_URL=https://cookie-mcp.example.com
+CLOUDCOOKIE_MCP_BEARER_TOKEN=my-secret-mcp-token
+```
+
+### Directly run + static Bearer Token
+
+```sh
+./cloudcookie-mcp \
+  --server-url https://cloudcookie.sagan.me \
+  --e2e-key <64-char-hex-root-key> \
+  --transport http \
+  --listen 0.0.0.0:6777 \
+  --bearer-token "my-secret-mcp-token"
+```
+
+### Built-in OAuth 2.1 Server
+
+PKCE + Dynamic Client Registration for Claude / Cursor / MCP clients.
+
+```sh
+./cloudcookie-mcp \
+  --server-url https://cloudcookie.sagan.me \
+  --e2e-key <64-char-hex-root-key> \
+  --transport http \
+  --listen 0.0.0.0:6777 \
+  --public-url https://mcp.example.com \
+  --oauth \
+  --oauth-secret "my-consent-passphrase"
+```
+
+### External OAuth / OIDC Provider (JWKS)
+
+```sh
+./cloudcookie-mcp \
+  --server-url https://cloudcookie.sagan.me \
+  --e2e-key <64-char-hex-root-key> \
+  --transport http \
+  --listen 0.0.0.0:6777 \
+  --public-url https://mcp.example.com \
+  --oauth-issuer https://auth.example.com \
+  --oauth-jwks-url https://auth.example.com/.well-known/jwks.json \
+  --oauth-audience https://mcp.example.com/mcp
+```
+
+## MCP Client Configuration Examples
+
+### Hermes (http)
+
+Hermes Agent `~/.hermes/config.yaml` :
+
+```yaml
+mcp_servers:
+  cookie:
+    url: "https://cookie-mcp.example.com/mcp"
+    headers:
+      Authorization: "Bearer ${COOKIE_MCP_TOKEN}"
+```
+
+`~/.hermes/.env` :
+
+```sh
+COOKIE_MCP_TOKEN=aabbccddeeff
+```
+
+See [Hermes document](https://hermes-agent.nousresearch.com/docs/user-guide/configuration) for more.
+
+### stdio
+
+```json
+{
+  "mcpServers": {
+    "cloudcookie": {
+      "command": "/path/to/cloudcookie-mcp",
+      "env": {
+        "CLOUDCOOKIE_SERVER_URL": "https://cloudcookie.sagan.me",
+        "CLOUDCOOKIE_E2E_KEY": "your-64-char-hex-root-key",
+        "CLOUDCOOKIE_BLOCK_DOMAINS": "chase.com,paypal.com"
+      }
+    }
+  }
+}
+```
 
 ## Features
 
@@ -21,14 +156,14 @@
 
 Requires Go 1.24+:
 
-```bash
+```sh
 cd mcp
 go build -o cloudcookie-mcp .
 ```
 
 Run tests:
 
-```bash
+```sh
 cd mcp
 go test -v ./...
 ```
@@ -63,63 +198,6 @@ All options can be passed via CLI flags or environment variables:
 | `--oauth-scope`           | `CLOUDCOOKIE_MCP_OAUTH_SCOPE`           | —                | Required JWT `scope` claim for external OAuth                                      |
 | `--print-client-id`       | —                                       | `false`          | Print the derived 64-char hex `client_id` and exit                                 |
 | `--version`               | —                                       | `false`          | Print version and exit                                                             |
-
-### HTTP + Auth Examples (Behind Reverse Proxy)
-
-**1. Static Bearer Token:**
-
-```bash
-./cloudcookie-mcp \
-  --server-url https://cloudcookie.sagan.me \
-  --e2e-key <64-char-hex-root-key> \
-  --transport http \
-  --listen 0.0.0.0:6777 \
-  --bearer-token "my-secret-mcp-token"
-```
-
-**2. Built-in OAuth 2.1 Server (PKCE + Dynamic Client Registration for Claude / Cursor / MCP clients):**
-
-```bash
-./cloudcookie-mcp \
-  --server-url https://cloudcookie.sagan.me \
-  --e2e-key <64-char-hex-root-key> \
-  --transport http \
-  --listen 0.0.0.0:6777 \
-  --public-url https://mcp.example.com \
-  --oauth \
-  --oauth-secret "my-consent-passphrase"
-```
-
-**3. External OAuth / OIDC Provider (JWKS):**
-
-```bash
-./cloudcookie-mcp \
-  --server-url https://cloudcookie.sagan.me \
-  --e2e-key <64-char-hex-root-key> \
-  --transport http \
-  --listen 0.0.0.0:6777 \
-  --public-url https://mcp.example.com \
-  --oauth-issuer https://auth.example.com \
-  --oauth-jwks-url https://auth.example.com/.well-known/jwks.json \
-  --oauth-audience https://mcp.example.com/mcp
-```
-
-### MCP Client Configuration Example
-
-```json
-{
-  "mcpServers": {
-    "cloudcookie": {
-      "command": "/path/to/cloudcookie-mcp",
-      "env": {
-        "CLOUDCOOKIE_SERVER_URL": "https://cloudcookie.sagan.me",
-        "CLOUDCOOKIE_E2E_KEY": "your-64-char-hex-root-key",
-        "CLOUDCOOKIE_BLOCK_DOMAINS": "chase.com,paypal.com"
-      }
-    }
-  }
-}
-```
 
 ---
 

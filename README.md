@@ -1,6 +1,53 @@
-# CloudCookie
+## CloudCookie
 
-CloudCookie is an end-to-end encrypted, multi-slot self-hosting browser cookie synchronization system inspired by [CookieCloud][]. It consists of a zero-knowledge Rust server and a cross-browser extension (Chrome MV3 & Firefox) built with WXT, React, and TypeScript.
+[CloudCookie][] is an end-to-end encrypted, multi-slot self-hosting browser cookies & bookmarks synchronization system inspired by [CookieCloud][]. It consists of a zero-knowledge Rust server and a cross-browser extension (Chrome MV3 & Firefox) built with WXT, React, and TypeScript.
+
+The browser extension uploads cookies & bookmarks of current browser instance to the server automatically and periodically in the background. Each browser intance uploads data to it's own "slot" so they won't conflict. The uploaded cookies & bookmarks can be imported to any another browser instance via the same extension on-demand at any time. You can choose to import cookies of current browser tab website or all websites.
+
+It also includes a [MCP server](./mcp/README.md) which can be deployed separately to give your AI agent access to your browser data.
+
+- [CloudCookie](#cloudcookie)
+- [Quick Start](#quick-start)
+  - [Install Browser Extension](#install-browser-extension)
+  - [Official Demo Server](#official-demo-server)
+- [Features](#features)
+- [Project Structure](#project-structure)
+- [Guides](#guides)
+  - [Run CloudCookie server with Docker Compose](#run-cloudcookie-server-with-docker-compose)
+  - [Server Configuration](#server-configuration)
+  - [Build and Run CloudCookie server](#build-and-run-cloudcookie-server)
+  - [Build and Load the Browser Extension](#build-and-load-the-browser-extension)
+  - [Server Tests](#server-tests)
+  - [Extension Type-Check and Tests](#extension-type-check-and-tests)
+  - [Build and Test MCP Server](#build-and-test-mcp-server)
+- [License](#license)
+
+---
+
+## Quick Start
+
+### Install Browser Extension
+
+You can install CloudCookie browser extension directly from browser extension store:
+
+- [Chrome Web Store](https://chromewebstore.google.com/detail/cloudcookie/mepfaodpnpcfocghicbhpfobklcecedn)
+
+<details>
+<summary>Extension Screenshot</summary>
+
+![Extension Popup Screenshot](./docs/screenshots/extension.png)
+
+</details>
+
+### Official Demo Server
+
+An official public-mode instance is available at **<https://cloudcookie.sagan.me/>**. It's selectable directly from the browser extension's server dropdown):
+
+- **Public Mode**: Anyone can connect and use it without prior registration or admin approval.
+- **Demo / Evaluation / Test Only**: This server is provided strictly for demonstration, evaluation, and testing purposes. Stored data may be deleted or flushed at any time without prior notice.
+- For production or persistent cookie synchronization, self-host your own `cloudcookie-server` instance.
+
+---
 
 ## Features
 
@@ -23,19 +70,9 @@ CloudCookie is an end-to-end encrypted, multi-slot self-hosting browser cookie s
 - [`ext/SCHEMA.md`](ext/SCHEMA.md) — Browser storage layout and encrypted Slot `0` / Slot `1+` JSON schemas.
 - [`LICENSE`](LICENSE) — MIT License.
 
----
+## Guides
 
-## Quick Start
-
-### Official Demo Server
-
-An official public-mode instance is available at **<https://cloudcookie.sagan.me/>** (also selectable directly from the browser extension's server dropdown):
-
-- **Public Mode**: Anyone can connect and use it without prior registration or admin approval.
-- **Demo / Evaluation / Test Only**: This server is provided strictly for demonstration, evaluation, and testing purposes. Stored data may be deleted or flushed at any time without prior notice.
-- For production or persistent cookie synchronization, self-host your own `cloudcookie-server` instance.
-
-### Run CloudCookie server with Docker Compose (Traefik)
+### Run CloudCookie server with Docker Compose
 
 Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to GitHub Container Registry (`ghcr.io/sagan/cloudcookie`).
 
@@ -47,6 +84,8 @@ services:
     image: ghcr.io/sagan/cloudcookie:latest
     container_name: cloudcookie
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:6767:6767"
     environment:
       CLOUDCOOKIE_ADMIN_TOKEN: "${CLOUDCOOKIE_ADMIN_TOKEN:-}"
       # Optional: enable approval mode or public mode (default is private mode)
@@ -62,13 +101,18 @@ services:
       - "traefik.http.services.${COMPOSE_PROJECT_NAME}.loadbalancer.server.port=6767"
 ```
 
+`.env` :
+
+```sh
+DOMAIN=cloudcookie.example.com
+CLOUDCOOKIE_ADMIN_TOKEN=my-admin-token
+```
+
 Set `CLOUDCOOKIE_ADMIN_TOKEN` env to the admin token, if not set a ephemeral random one is generated on every startup and printed to the stderr.
 
 Open `https://<domain>/admin.html` and auth with the admin token to open Admin UI.
 
----
-
-## Server Configuration
+### Server Configuration
 
 All options can be passed as CLI flags or environment variables:
 
@@ -89,29 +133,25 @@ All options can be passed as CLI flags or environment variables:
 | `--max-body-bytes`           | `CLOUDCOOKIE_MAX_BODY_BYTES`           | `16777216`             | Maximum HTTP request body size in bytes (16 MiB)                    |
 | `--rate-limit-per-min`       | `CLOUDCOOKIE_RATE_LIMIT_PER_MIN`       | `120`                  | Maximum requests per minute per IP (`0` disables)                   |
 
----
-
-## Development & Testing
-
-### Build & Run CloudCookie server
+### Build and Run CloudCookie server
 
 Requires a Rust toolchain (`cargo`).
 
-```bash
+```sh
 cd server
 cargo build --release
 ```
 
 Run in **Private** mode (default—clients must be pre-authorized via `/admin/*`):
 
-```bash
+```sh
 CLOUDCOOKIE_ADMIN_TOKEN="your-secret-admin-token" \
 ./target/release/cloudcookie-server
 ```
 
 Or run in **Approval** mode (unknown clients are queued as pending for admin approval) or **Public** mode (auto-approve new clients):
 
-```bash
+```sh
 # Approval mode
 ./target/release/cloudcookie-server --auto-register-pending
 
@@ -131,11 +171,11 @@ Once running:
 
 > **Production Note**: Deploy behind a TLS-terminating reverse proxy (HTTPS) so metadata and signed requests within `auth_window_secs` are protected in transit.
 
-### Build & Load the Browser Extension
+### Build and Load the Browser Extension
 
 Requires Node.js and npm.
 
-```bash
+```sh
 cd ext
 npm install
 npm run build
@@ -152,22 +192,22 @@ To load in Chrome/Chromium:
 
 ### Server Tests
 
-```bash
+```sh
 cd server
 cargo test
 ```
 
-### Extension Type-Check & Tests
+### Extension Type-Check and Tests
 
-```bash
+```sh
 cd ext
 npm run compile
 npm test
 ```
 
-### MCP Server Build & Tests
+### Build and Test MCP Server
 
-```bash
+```sh
 cd mcp
 go test ./...
 go build -o cloudcookie-mcp .
@@ -181,4 +221,5 @@ See [`mcp/README.md`](mcp/README.md) for configuration and MCP protocol details.
 
 This project is licensed under the [MIT License](LICENSE).
 
+[CloudCookie]: https://github.com/sagan/CloudCookie
 [CookieCloud]: https://github.com/easychen/CookieCloud
