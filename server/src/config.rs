@@ -57,7 +57,11 @@ pub struct Config {
     #[arg(long, env = "CLOUDCOOKIE_MAX_BODY_BYTES", default_value_t = 16 * 1024 * 1024)]
     pub max_body_bytes: usize,
 
-    /// Maximum requests per minute per IP (0 disables rate limiting)
+    /// Maximum requests per minute per client_id (sync) / per IP (admin & unauthenticated; 0 disables rate limiting)
     #[arg(long, env = "CLOUDCOOKIE_RATE_LIMIT_PER_MIN", default_value_t = 120)]
     pub rate_limit_per_min: u32,
+
+    /// Trusted reverse proxy IPs or CIDRs (comma-separated or repeated) for X-Forwarded-For / CF-Connecting-IP
+    #[arg(long = "trusted-proxy", env = "CLOUDCOOKIE_TRUSTED_PROXIES", value_delimiter = ',')]
+    pub trusted_proxies: Vec<String>,
 }

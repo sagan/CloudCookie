@@ -16,8 +16,9 @@ import { isValidRootKey } from '../../lib/crypto';
 import {
   createNewSlot,
   renameSlot,
-  updateLocalStorageDomains,
+  updateLocalStorageDomainsWithVersion,
 } from '../../lib/slots';
+import { recordSyncedSlot0Version } from '../../lib/slot0Sync';
 import {
   clearBookmarksUploadState,
   clearSlotBinding,
@@ -134,6 +135,7 @@ const App: React.FC = () => {
 
         const syncedLocalStorageDomains = res.meta.local_storage_domains ?? [];
         await saveLocalState({ local_storage_domains: syncedLocalStorageDomains });
+        await recordSyncedSlot0Version(targetClient.serverUrl, targetClient.clientId, res.slot0Version);
         setLocalState((prev) => ({
           ...prev,
           local_storage_domains: syncedLocalStorageDomains,
@@ -214,6 +216,7 @@ const App: React.FC = () => {
 
         const syncedLocalStorageDomains = res.meta.local_storage_domains ?? [];
         await saveLocalState({ local_storage_domains: syncedLocalStorageDomains });
+        await recordSyncedSlot0Version(c.serverUrl, c.clientId, res.slot0Version);
         setLocalState(await getLocalState());
 
         const currentMetaEntry = effectiveUsingSlot
@@ -425,10 +428,17 @@ const App: React.FC = () => {
 
   const handleSaveLocalStorageDomains = async (domains: string[]) => {
     if (!client) return;
-    const updatedMeta = await updateLocalStorageDomains(client, domains);
+    const { meta: updatedMeta, slot0Version } = await updateLocalStorageDomainsWithVersion(
+      client,
+      domains,
+    );
     setMeta(updatedMeta);
-    await updateScopedCacheMeta(client.serverUrl, client.clientId, { meta: updatedMeta });
+    await updateScopedCacheMeta(client.serverUrl, client.clientId, {
+      meta: updatedMeta,
+      slot0Version,
+    });
     await saveLocalState({ local_storage_domains: updatedMeta.local_storage_domains ?? [] });
+    await recordSyncedSlot0Version(client.serverUrl, client.clientId, slot0Version);
     setLocalState(await getLocalState());
   };
 

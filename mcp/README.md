@@ -221,7 +221,7 @@ Lists active browser cookie slots from encrypted Slot `0` metadata (falling back
 
 - **Arguments**:
   - `refresh` (`boolean`, optional): Bypass cache and fetch fresh metadata.
-- **Returns**: `{ slot_count, slots: [{ slot, name, created_at, updated_at, version, size_bytes }] }`.
+- **Returns**: `{ slot_count, slots: [{ slot, name, created_at, updated_at?, version?, size_bytes? }] }` (`updated_at` reflects the slot's last data upload timestamp when available, not Slot `0` metadata update time).
 
 #### 2. `list_domains`
 
@@ -241,7 +241,7 @@ Retrieves decrypted cookies for a target `url` or `domain`.
   - `url` (`string`, optional): Target HTTP/HTTPS URL (e.g. `https://github.com/settings`). Applies RFC 6265 domain, path, `Secure`, and expiration matching. Either `url` or `domain` is required.
   - `domain` (`string`, optional): Target domain (e.g. `github.com`). Either `url` or `domain` is required.
   - `format` (`string`, optional, default `"header"`): One of `"header"`, `"json"`, `"playwright"`, `"netscape"`, `"all"`.
-  - `slot` (`integer`, optional, `>= 1`): Slot ID.
+  - `slot` (`integer`, optional, `>= 1`): Slot ID. If omitted and `--default-slot` is not set, fetches all active slots concurrently and selects the slot with the freshest matching cookies for the target site (comparing `expirationDate`, prioritizing non-CDN cookies).
   - `include_subdomains` (`boolean`, optional, default `true`): Include subdomain cookies when querying by `domain` (ignored when `url` is used).
   - `include_expired` (`boolean`, optional, default `false`): Include expired cookies.
   - `names` (`string[]`, optional): Filter to specific cookie names.

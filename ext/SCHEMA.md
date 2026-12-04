@@ -61,6 +61,7 @@ Encrypted with XAES-256-GCM (`AAD = cloudcookie-v1:<client_id>:0:<version>`):
 - `local_storage_domains` (optional `string[]`) is global to the `client_id` and specifies exact hostnames (no subdomains) opted into `localStorage` collection and upload.
 - All slot payloads include a root-level `"type"` field (`"meta"`, `"cookies"`, or `"bookmarks"`) for self-describing deserialization; readers treat `"type"` as optional for backwards compatibility with legacy payloads.
 - Routine cookie uploads only update Slot `1+` and do not touch Slot 0.
+- **Note on `slots[id].updated_at`**: Each entry's `updated_at` in Slot 0 only records when that slot's **metadata** in Slot 0 was last modified (e.g., created, renamed, or soft-deleted); it is **not** updated by routine cookie or bookmark uploads. Consumers must use the server `list` response's `updated_at` or the decrypted Slot `1+` payload's `updated_at` to determine when a slot's data was last uploaded.
 
 ---
 

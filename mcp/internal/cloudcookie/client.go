@@ -308,6 +308,9 @@ func (c *Client) GetSlotData(ctx context.Context, slot uint32, refresh bool) (*S
 }
 
 // ListSlots returns active slots combining authenticated Slot 0 metadata with server list info.
+// Note: Slot 0's entry.UpdatedAt only tracks metadata changes (e.g., rename/create) and is not
+// updated on routine cookie uploads, so SlotSummary.UpdatedAt is populated from cached Slot 1+
+// data or the server list's updated_at timestamp instead.
 func (c *Client) ListSlots(ctx context.Context, refresh bool) ([]SlotSummary, error) {
 	meta, err := c.GetMeta(ctx, refresh)
 	if err != nil {
@@ -338,11 +341,14 @@ func (c *Client) ListSlots(ctx context.Context, refresh bool) ([]SlotSummary, er
 				Slot:      entry.Slot,
 				Name:      entry.Name,
 				CreatedAt: entry.CreatedAt,
-				UpdatedAt: entry.UpdatedAt,
 			}
-			if srv, ok := serverMap[entry.Slot]; ok {
+			srv, hasSrv := serverMap[entry.Slot]
+			if hasSrv {
 				summary.Version = srv.Version
 				summary.SizeBytes = srv.SizeBytes
+				if ts, ok := parseServerTimestamp(srv.UpdatedAt); ok {
+					summary.UpdatedAt = ts
+				}
 			}
 			c.mu.RLock()
 			if cached, ok := c.slotCache[entry.Slot]; ok {
@@ -352,6 +358,9 @@ func (c *Client) ListSlots(ctx context.Context, refresh bool) ([]SlotSummary, er
 				summary.DomainCount = &dc
 				if cached.payload.Meta != nil {
 					summary.Meta = cached.payload.Meta
+				}
+				if cached.payload.UpdatedAt > 0 && (!hasSrv || cached.version == srv.Version) {
+					summary.UpdatedAt = cached.payload.UpdatedAt
 				}
 			}
 			c.mu.RUnlock()
@@ -364,12 +373,16 @@ func (c *Client) ListSlots(ctx context.Context, refresh bool) ([]SlotSummary, er
 				continue
 			}
 			seen[srv.Slot] = true
-			result = append(result, SlotSummary{
+			summary := SlotSummary{
 				Slot:      srv.Slot,
 				Name:      fmt.Sprintf("Slot %d", srv.Slot),
 				Version:   srv.Version,
 				SizeBytes: srv.SizeBytes,
-			})
+			}
+			if ts, ok := parseServerTimestamp(srv.UpdatedAt); ok {
+				summary.UpdatedAt = ts
+			}
+			result = append(result, summary)
 		}
 	} else {
 		return nil, listErr
@@ -379,6 +392,17 @@ func (c *Client) ListSlots(ctx context.Context, refresh bool) ([]SlotSummary, er
 		return result[i].Slot < result[j].Slot
 	})
 	return result, nil
+}
+
+func parseServerTimestamp(raw string) (int64, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return 0, false
+	}
+	return t.UnixMilli(), true
 }
 
 // ResolveSlot returns the requested slot if > 0, otherwise the configured defaultSlot,

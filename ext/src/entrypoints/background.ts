@@ -1,5 +1,12 @@
 import browser from 'webextension-polyfill';
-import { getLocalState, saveLocalState } from '../lib/storage';
+import { CloudCookieClient } from '../lib/api';
+import { isValidRootKey } from '../lib/crypto';
+import {
+  hasSyncedSlot0VersionMismatch,
+  SYNC_SLOT0_VERSIONS_KEY,
+  syncSlot0FromServer,
+} from '../lib/slot0Sync';
+import { getLocalState, getSyncSettings, saveLocalState } from '../lib/storage';
 import {
   invalidateUploads,
   performBookmarksUpload,
@@ -45,13 +52,33 @@ async function ensureAlarm(): Promise<void> {
 export default defineBackground(() => {
   browser.runtime.onInstalled.addListener(() => {
     void ensureAlarm();
+    void syncSlot0FromServer().catch(() => {});
   });
 
   browser.runtime.onStartup.addListener(() => {
     void ensureAlarm();
+    void syncSlot0FromServer().catch(() => {});
   });
 
   void ensureAlarm();
+
+  browser.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'sync' || !changes[SYNC_SLOT0_VERSIONS_KEY]) return;
+    const newSyncVersions = changes[SYNC_SLOT0_VERSIONS_KEY].newValue;
+    void (async () => {
+      const sync = await getSyncSettings();
+      if (!sync.server_url || !isValidRootKey(sync.root_key)) return;
+      const client = new CloudCookieClient(sync.server_url, sync.root_key);
+      const mismatch = await hasSyncedSlot0VersionMismatch(
+        client.serverUrl,
+        client.clientId,
+        newSyncVersions,
+      );
+      if (mismatch) {
+        await syncSlot0FromServer();
+      }
+    })().catch(() => {});
+  });
 
   const onBookmarkChange = () => {
     void scheduleBookmarksUploadFromEvent();
@@ -76,6 +103,8 @@ export default defineBackground(() => {
 
   browser.alarms.onAlarm.addListener(async (alarm) => {
     if (alarm.name !== ALARM_NAME) return;
+
+    await syncSlot0FromServer().catch(() => {});
 
     const local = await getLocalState();
     const intervalMs = Math.max(1, local.upload_interval_minutes) * 60 * 1000;
@@ -102,7 +131,9 @@ export default defineBackground(() => {
     if (!msg || typeof msg.type !== 'string') return;
 
     if (msg.type === 'UPLOAD_NOW') {
-      return performUpload({ force: true });
+      return syncSlot0FromServer()
+        .catch(() => {})
+        .then(() => performUpload({ force: true }));
     }
     if (msg.type === 'UPLOAD_BOOKMARKS_NOW') {
       return performBookmarksUpload({ force: true });

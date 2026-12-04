@@ -589,6 +589,7 @@ impl Storage {
         }
 
         let client_id = client_id.to_string();
+        let label = normalize_label(label);
         let now_str = Utc::now().to_rfc3339();
 
         self.with_write_conn(move |conn| {
@@ -621,6 +622,7 @@ impl Storage {
         }
 
         let client_id = client_id.to_string();
+        let label = normalize_label(label);
         let now_str = Utc::now().to_rfc3339();
 
         self.with_write_conn(move |conn| {
@@ -655,6 +657,34 @@ impl Storage {
             let affected = tx.execute(
                 "UPDATE clients SET status = 'revoked' WHERE client_id = ?1",
                 params![client_id],
+            )?;
+            if affected == 0 {
+                return Err(StorageError::ClientNotFound);
+            }
+            let record = load_client_record(&tx, &client_id)?
+                .ok_or(StorageError::ClientNotFound)?;
+            tx.commit()?;
+            Ok(record)
+        })
+        .await
+    }
+
+    pub async fn update_client_label(
+        &self,
+        client_id: &str,
+        label: Option<String>,
+    ) -> Result<ClientRecord, StorageError> {
+        if !validate_client_id(client_id) {
+            return Err(StorageError::InvalidClientId);
+        }
+
+        let client_id = client_id.to_string();
+        let label = normalize_label(label);
+        self.with_write_conn(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let affected = tx.execute(
+                "UPDATE clients SET label = ?1 WHERE client_id = ?2",
+                params![label, client_id],
             )?;
             if affected == 0 {
                 return Err(StorageError::ClientNotFound);
@@ -923,6 +953,17 @@ fn row_to_client_record(row: &rusqlite::Row<'_>) -> Result<ClientRecord, rusqlit
         last_seen_at: parse_rfc3339(&last_seen_at_str).map_err(chrono_to_sqlite_err)?,
         request_count: u64::try_from(request_count).unwrap_or(0),
         slots: BTreeMap::new(),
+    })
+}
+
+fn normalize_label(label: Option<String>) -> Option<String> {
+    label.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
     })
 }
 

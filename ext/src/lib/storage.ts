@@ -3,6 +3,7 @@ import { normalizeServerUrl } from './api';
 import { DEFAULT_LOCAL_STATE, type LocalState, type SyncSettings } from './types';
 
 const SYNC_KEYS: (keyof SyncSettings)[] = ['server_url', 'root_key'];
+const SYNC_SLOT0_VERSIONS_KEY = 'slot0_versions';
 const LOCAL_KEYS: (keyof LocalState)[] = Object.keys(DEFAULT_LOCAL_STATE) as (keyof LocalState)[];
 
 export async function getSyncSettings(): Promise<SyncSettings> {
@@ -170,7 +171,7 @@ export async function clearBookmarksUploadState(): Promise<void> {
 
 export async function clearAllExtensionData(): Promise<void> {
   await Promise.all([
-    browser.storage.sync.remove(SYNC_KEYS),
+    browser.storage.sync.remove([...SYNC_KEYS, SYNC_SLOT0_VERSIONS_KEY]),
     browser.storage.local.clear(),
   ]);
 }

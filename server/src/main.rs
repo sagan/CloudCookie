@@ -1,7 +1,8 @@
 use clap::Parser;
 use cloudcookie_server::config::Config;
 use cloudcookie_server::crypto::generate_random_token;
-use cloudcookie_server::server::{build_router, AppState, NonceCache};
+use cloudcookie_server::rate_limit::parse_trusted_proxies;
+use cloudcookie_server::server::{build_router_with_trusted_proxies, AppState, NonceCache};
 use cloudcookie_server::storage::Storage;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -67,7 +68,13 @@ async fn main() {
         tracing::info!("APPROVAL mode enabled: new client_ids will be registered as pending admin approval");
     }
 
-    let app = build_router(state, cfg.rate_limit_per_min);
+    let trusted_proxies = parse_trusted_proxies(&cfg.trusted_proxies)
+        .expect("invalid --trusted-proxy / CLOUDCOOKIE_TRUSTED_PROXIES value");
+    if !trusted_proxies.is_empty() {
+        tracing::info!("Trusted reverse proxies configured: {} entries", trusted_proxies.len());
+    }
+
+    let app = build_router_with_trusted_proxies(state, cfg.rate_limit_per_min, trusted_proxies);
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .expect("failed to bind listen address");

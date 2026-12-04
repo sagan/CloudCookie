@@ -494,10 +494,10 @@ export async function fetchBookmarksSlot(
   }
 }
 
-export async function updateLocalStorageDomains(
+export async function updateLocalStorageDomainsWithVersion(
   client: CloudCookieClient,
   domains: string[],
-): Promise<Slot0Payload> {
+): Promise<{ meta: Slot0Payload; slot0Version: number }> {
   const normalized = normalizeDomainsList(domains) ?? [];
 
   for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
@@ -508,8 +508,8 @@ export async function updateLocalStorageDomains(
     });
 
     try {
-      await client.updateSlot(0, version, updatedMeta);
-      return updatedMeta;
+      const res = await client.updateSlot(0, version, updatedMeta);
+      return { meta: updatedMeta, slot0Version: res.version };
     } catch (err) {
       if (err instanceof ApiError && err.code === 'version_conflict' && attempt < MAX_CAS_RETRIES - 1) {
         continue;
@@ -519,4 +519,12 @@ export async function updateLocalStorageDomains(
   }
 
   throw new Error('Failed to update localStorage whitelist domains due to concurrent updates');
+}
+
+export async function updateLocalStorageDomains(
+  client: CloudCookieClient,
+  domains: string[],
+): Promise<Slot0Payload> {
+  const { meta } = await updateLocalStorageDomainsWithVersion(client, domains);
+  return meta;
 }

@@ -2,16 +2,18 @@ use crate::crypto::{
     constant_time_token_eq, validate_client_id, validate_encrypted_blob, validate_request_nonce,
     verify_request_signature,
 };
-use crate::rate_limit::{rate_limit_middleware, RateLimiter};
+use crate::rate_limit::{
+    rate_limit_middleware, rate_limited_response, ClientIp, IpCidr, RateLimiter,
+};
 use crate::storage::{ClientStatus, Storage, StorageError};
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Query, State},
     http::{header, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, post},
-    Json, Router,
+    routing::{get, patch, post},
+    Extension, Json, Router,
 };
 use chrono::Utc;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -173,15 +175,32 @@ pub struct AdminApproveRequest {
     pub label: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AdminUpdateClientRequest {
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
 pub fn build_router(state: AppState, rate_limit_per_min: u32) -> Router {
-    let limiter = RateLimiter::new(rate_limit_per_min);
+    build_router_with_trusted_proxies(state, rate_limit_per_min, Vec::new())
+}
+
+pub fn build_router_with_trusted_proxies(
+    state: AppState,
+    rate_limit_per_min: u32,
+    trusted_proxies: Vec<IpCidr>,
+) -> Router {
+    let limiter = RateLimiter::new(rate_limit_per_min, trusted_proxies);
     let max_body = state.max_body_bytes;
 
     let admin_routes = Router::new()
         .route("/clients", get(admin_list_clients).post(admin_preauth_client))
         .route("/clients/{client_id}/approve", post(admin_approve_client))
         .route("/clients/{client_id}/revoke", post(admin_revoke_client))
-        .route("/clients/{client_id}", delete(admin_delete_client))
+        .route(
+            "/clients/{client_id}",
+            patch(admin_update_client).delete(admin_delete_client),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), admin_auth_middleware));
 
     Router::new()
@@ -221,6 +240,7 @@ async fn handle_root_help(State(state): State<AppState>) -> impl IntoResponse {
            POST /admin/clients                    Pre-authorize client (Bearer token required)\n\
            POST /admin/clients/{{client_id}}/approve  Approve client (Bearer token required)\n\
            POST /admin/clients/{{client_id}}/revoke   Revoke client (Bearer token required)\n\
+           PATCH /admin/clients/{{client_id}}         Update client label (Bearer token required)\n\
            DELETE /admin/clients/{{client_id}}        Delete client (Bearer token required)\n\
          \n\
          Sync Request (POST /):\n\
@@ -281,11 +301,34 @@ async fn handle_health() -> impl IntoResponse {
     }))
 }
 
+async fn charge_ip_limit(limiter: Option<&RateLimiter>, client_ip: Option<ClientIp>) -> Option<Response> {
+    if let (Some(limiter), Some(ClientIp(ip))) = (limiter, client_ip) {
+        if let Err(retry_after) = limiter.check_ip(ip).await {
+            return Some(rate_limited_response(retry_after));
+        }
+    }
+    None
+}
+
 async fn handle_sync(
     State(state): State<AppState>,
-    Json(req): Json<SyncRequest>,
+    limiter: Option<Extension<RateLimiter>>,
+    client_ip: Option<Extension<ClientIp>>,
+    payload: Result<Json<SyncRequest>, JsonRejection>,
 ) -> Response {
-    let mut res = handle_sync_inner(state, req).await;
+    let limiter = limiter.map(|Extension(l)| l);
+    let client_ip = client_ip.map(|Extension(ip)| ip);
+
+    let mut res = match payload {
+        Ok(Json(req)) => handle_sync_inner(state, req, limiter.as_ref(), client_ip).await,
+        Err(rejection) => {
+            if let Some(limit_res) = charge_ip_limit(limiter.as_ref(), client_ip).await {
+                limit_res
+            } else {
+                rejection.into_response()
+            }
+        }
+    };
     res.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
@@ -293,13 +336,16 @@ async fn handle_sync(
     res
 }
 
-async fn handle_sync_inner(state: AppState, req: SyncRequest) -> Response {
+fn verify_sync_request<'a>(
+    state: &AppState,
+    req: &'a SyncRequest,
+) -> Result<(SyncAction, Option<u64>, i64, &'a str), Response> {
     if !validate_client_id(&req.client_id) {
-        return error_response(
+        return Err(error_response(
             StatusCode::BAD_REQUEST,
             "invalid_client_id",
             "client_id must be a 64-character lowercase hex Ed25519 public key",
-        );
+        ));
     }
 
     let action = match (req.action, req.encrypted.as_ref()) {
@@ -312,48 +358,48 @@ async fn handle_sync_inner(state: AppState, req: SyncRequest) -> Response {
         (SyncAction::Delete, Some(SlotParam::Index(s))) => s.to_string(),
         (SyncAction::Delete, Some(SlotParam::All)) => "all".to_string(),
         (SyncAction::Delete, None) => {
-            return error_response(
+            return Err(error_response(
                 StatusCode::BAD_REQUEST,
                 "missing_slot",
                 "slot field is required for delete action (use a 0-based index or \"all\")",
-            );
+            ));
         }
         (SyncAction::List, _) => "-".to_string(),
         (SyncAction::Get | SyncAction::Update, Some(SlotParam::All)) => {
-            return error_response(
+            return Err(error_response(
                 StatusCode::BAD_REQUEST,
                 "invalid_slot",
                 "slot \"all\" is only valid for delete action",
-            );
+            ));
         }
         (SyncAction::Get | SyncAction::Update, Some(SlotParam::Index(s))) => s.to_string(),
         (SyncAction::Get | SyncAction::Update, None) => "0".to_string(),
     };
 
     let Some(timestamp) = req.timestamp else {
-        return error_response(
+        return Err(error_response(
             StatusCode::BAD_REQUEST,
             "missing_timestamp",
             "timestamp field is required",
-        );
+        ));
     };
     let Some(ref nonce) = req.nonce else {
-        return error_response(
+        return Err(error_response(
             StatusCode::BAD_REQUEST,
             "missing_nonce",
             "nonce field is required",
-        );
+        ));
     };
     if !validate_request_nonce(nonce) {
-        return error_response(
+        return Err(error_response(
             StatusCode::BAD_REQUEST,
             "invalid_nonce",
             "nonce must be a 32-character lowercase hex string",
-        );
+        ));
     }
     let now_secs = Utc::now().timestamp();
     if (now_secs - timestamp).abs() > state.auth_window_secs {
-        return (
+        return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({
                 "ok": false,
@@ -362,34 +408,34 @@ async fn handle_sync_inner(state: AppState, req: SyncRequest) -> Response {
                 "message": "Request timestamp is outside the allowed authorization window",
             })),
         )
-            .into_response();
+            .into_response());
     }
 
     let expected_version = match action {
         SyncAction::Update => {
             let Some(ver) = req.expected_version else {
-                return error_response(
+                return Err(error_response(
                     StatusCode::BAD_REQUEST,
                     "missing_expected_version",
                     "expected_version field is required for update action",
-                );
+                ));
             };
             if req.encrypted.is_none() {
-                return error_response(
+                return Err(error_response(
                     StatusCode::BAD_REQUEST,
                     "missing_encrypted",
                     "encrypted field is required for update action",
-                );
+                ));
             }
             Some(ver)
         }
         SyncAction::Get | SyncAction::Delete | SyncAction::List => {
             if req.encrypted.is_some() {
-                return error_response(
+                return Err(error_response(
                     StatusCode::BAD_REQUEST,
                     "unexpected_encrypted",
                     "encrypted field must not be provided for get/delete/list action",
-                );
+                ));
             }
             None
         }
@@ -408,11 +454,36 @@ async fn handle_sync_inner(state: AppState, req: SyncRequest) -> Response {
     )
     .is_err()
     {
-        return error_response(
+        return Err(error_response(
             StatusCode::UNAUTHORIZED,
             "invalid_signature",
             "Invalid Ed25519 request signature",
-        );
+        ));
+    }
+
+    Ok((action, expected_version, now_secs, nonce.as_str()))
+}
+
+async fn handle_sync_inner(
+    state: AppState,
+    req: SyncRequest,
+    limiter: Option<&RateLimiter>,
+    client_ip: Option<ClientIp>,
+) -> Response {
+    let (action, expected_version, now_secs, nonce) = match verify_sync_request(&state, &req) {
+        Ok(verified) => verified,
+        Err(err_res) => {
+            if let Some(limit_res) = charge_ip_limit(limiter, client_ip).await {
+                return limit_res;
+            }
+            return err_res;
+        }
+    };
+
+    if let Some(limiter) = limiter {
+        if let Err(retry_after) = limiter.check_client(&req.client_id).await {
+            return rate_limited_response(retry_after);
+        }
     }
 
     // Optional in-memory nonce replay cache (disabled by default)
@@ -845,6 +916,41 @@ async fn admin_revoke_client(
         ),
         Err(e) => {
             tracing::error!("admin revoke error: {e}");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+            )
+        }
+    }
+}
+
+async fn admin_update_client(
+    State(state): State<AppState>,
+    Path(client_id): Path<String>,
+    Json(body): Json<AdminUpdateClientRequest>,
+) -> Response {
+    match state.storage.update_client_label(&client_id, body.label).await {
+        Ok(record) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "client": record,
+            })),
+        )
+            .into_response(),
+        Err(StorageError::InvalidClientId) => error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_id",
+            "client_id must be a 64-character lowercase hex string",
+        ),
+        Err(StorageError::ClientNotFound) => error_response(
+            StatusCode::NOT_FOUND,
+            "client_not_found",
+            "Client ID not found",
+        ),
+        Err(e) => {
+            tracing::error!("admin update client error: {e}");
             error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",

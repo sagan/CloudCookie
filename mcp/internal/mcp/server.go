@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"strings"
+	"sync"
 
 	"github.com/sagan/cloudcookie-mcp/internal/bookmarks"
 	"github.com/sagan/cloudcookie-mcp/internal/cloudcookie"
@@ -23,6 +25,7 @@ Typical workflow:
 
 // CookieProvider abstracts the CloudCookie client for testability.
 type CookieProvider interface {
+	DefaultSlot() uint32
 	ListSlots(ctx context.Context, refresh bool) ([]cloudcookie.SlotSummary, error)
 	ResolveSlot(ctx context.Context, requestedSlot *uint32, refresh bool) (uint32, error)
 	GetSlotData(ctx context.Context, slot uint32, refresh bool) (*cloudcookie.SlotDataPayload, uint64, error)
@@ -289,25 +292,42 @@ func (s *Server) callGetCookies(ctx context.Context, rawArgs json.RawMessage) Ca
 		includeSubdomains = *args.IncludeSubdomains
 	}
 
-	slotID, err := s.provider.ResolveSlot(ctx, args.Slot, args.Refresh)
-	if err != nil {
-		return toolError(err.Error())
-	}
-
-	data, version, err := s.provider.GetSlotData(ctx, slotID, args.Refresh)
-	if err != nil {
-		return toolError(fmt.Sprintf("failed to fetch slot %d: %v", slotID, err))
-	}
-
-	matched, err := cookies.MatchCookies(data, s.policy, cookies.MatchOptions{
+	matchOpts := cookies.MatchOptions{
 		URL:               args.URL,
 		Domain:            args.Domain,
 		IncludeSubdomains: includeSubdomains,
 		IncludeExpired:    args.IncludeExpired,
 		Names:             args.Names,
-	})
-	if err != nil {
-		return toolError(err.Error())
+	}
+
+	var (
+		slotID  uint32
+		data    *cloudcookie.SlotDataPayload
+		version uint64
+		matched *cookies.MatchResult
+		err     error
+	)
+
+	if args.Slot != nil || s.provider.DefaultSlot() > 0 {
+		slotID, err = s.provider.ResolveSlot(ctx, args.Slot, args.Refresh)
+		if err != nil {
+			return toolError(err.Error())
+		}
+
+		data, version, err = s.provider.GetSlotData(ctx, slotID, args.Refresh)
+		if err != nil {
+			return toolError(fmt.Sprintf("failed to fetch slot %d: %v", slotID, err))
+		}
+
+		matched, err = cookies.MatchCookies(data, s.policy, matchOpts)
+		if err != nil {
+			return toolError(err.Error())
+		}
+	} else {
+		slotID, data, version, matched, err = s.resolveCookiesAcrossSlots(ctx, matchOpts, args.Refresh)
+		if err != nil {
+			return toolError(err.Error())
+		}
 	}
 
 	out := map[string]any{
@@ -339,6 +359,129 @@ func (s *Server) callGetCookies(ctx context.Context, rawArgs json.RawMessage) Ca
 	}
 
 	return toolJSON(out)
+}
+
+type slotFetchResult struct {
+	slot    uint32
+	data    *cloudcookie.SlotDataPayload
+	version uint64
+	err     error
+}
+
+func (s *Server) resolveCookiesAcrossSlots(
+	ctx context.Context,
+	matchOpts cookies.MatchOptions,
+	refresh bool,
+) (uint32, *cloudcookie.SlotDataPayload, uint64, *cookies.MatchResult, error) {
+	slots, err := s.provider.ListSlots(ctx, refresh)
+	if err != nil {
+		return 0, nil, 0, nil, fmt.Errorf("auto-discover slot: %w", err)
+	}
+	if len(slots) == 0 {
+		return 0, nil, 0, nil, errors.New("no active cookie slots found in CloudCookie")
+	}
+
+	results := make([]slotFetchResult, len(slots))
+	if len(slots) == 1 {
+		data, version, fetchErr := s.provider.GetSlotData(ctx, slots[0].Slot, refresh)
+		results[0] = slotFetchResult{
+			slot:    slots[0].Slot,
+			data:    data,
+			version: version,
+			err:     fetchErr,
+		}
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(len(slots))
+		for i, slot := range slots {
+			go func(idx int, slotID uint32) {
+				defer wg.Done()
+				data, version, fetchErr := s.provider.GetSlotData(ctx, slotID, refresh)
+				results[idx] = slotFetchResult{
+					slot:    slotID,
+					data:    data,
+					version: version,
+					err:     fetchErr,
+				}
+			}(i, slot.Slot)
+		}
+		wg.Wait()
+	}
+
+	var firstNonNoDataErr error
+	var available []slotFetchResult
+	for _, r := range results {
+		if r.err != nil {
+			var srvErr *cloudcookie.ServerError
+			if errors.As(r.err, &srvErr) && srvErr.Code == "no_data" {
+				continue
+			}
+			if firstNonNoDataErr == nil {
+				firstNonNoDataErr = fmt.Errorf("failed to fetch slot %d: %w", r.slot, r.err)
+			}
+			continue
+		}
+		if r.data != nil {
+			available = append(available, r)
+		}
+	}
+
+	if len(available) == 0 {
+		if firstNonNoDataErr != nil {
+			return 0, nil, 0, nil, firstNonNoDataErr
+		}
+		return 0, nil, 0, nil, errors.New("no active cookie slots with data found in CloudCookie")
+	}
+
+	var (
+		hasBest      bool
+		bestResult   slotFetchResult
+		bestMatched  *cookies.MatchResult
+		bestScore    cookies.FreshnessScore
+		fallbackIdx  int
+		hasFallback  bool
+	)
+
+	for i, r := range available {
+		if !hasFallback || r.data.UpdatedAt > available[fallbackIdx].data.UpdatedAt ||
+			(r.data.UpdatedAt == available[fallbackIdx].data.UpdatedAt && r.slot > available[fallbackIdx].slot) {
+			fallbackIdx = i
+			hasFallback = true
+		}
+
+		matched, matchErr := cookies.MatchCookies(r.data, s.policy, matchOpts)
+		if matchErr != nil {
+			return 0, nil, 0, nil, matchErr
+		}
+		score, ok := cookies.ScoreCookies(matched.Cookies, r.data.UpdatedAt)
+		if !ok {
+			continue
+		}
+		if !hasBest {
+			hasBest = true
+			bestResult = r
+			bestMatched = matched
+			bestScore = score
+			continue
+		}
+		cmp := cookies.CompareFreshnessDesc(score, bestScore)
+		if cmp < 0 || (cmp == 0 && r.slot > bestResult.slot) {
+			bestResult = r
+			bestMatched = matched
+			bestScore = score
+		}
+	}
+
+	if hasBest {
+		return bestResult.slot, bestResult.data, bestResult.version, bestMatched, nil
+	}
+
+	fb := available[fallbackIdx]
+	emptyMatched, matchErr := cookies.MatchCookies(fb.data, s.policy, matchOpts)
+	if matchErr != nil {
+		return 0, nil, 0, nil, matchErr
+	}
+	return fb.slot, fb.data, fb.version, emptyMatched, nil
 }
 
 type getSlotMetaArgs struct {
@@ -604,7 +747,7 @@ func toolDefinitions() []ToolDefinition {
 					"slot": map[string]any{
 						"type":        "integer",
 						"minimum":     1,
-						"description": "Optional slot ID (>= 1). Uses the configured default or most recently updated slot if omitted.",
+						"description": "Optional slot ID (>= 1). If omitted and no default slot is configured, queries all slots and selects the one with the freshest matching cookies for the target site (prioritizing non-CDN cookies by expirationDate).",
 					},
 					"include_subdomains": map[string]any{
 						"type":        "boolean",

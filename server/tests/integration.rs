@@ -9,7 +9,10 @@ use cloudcookie_server::crypto::{
     generate_request_nonce, generate_root_key, hex_decode, sign_request, validate_client_id,
     xaes_256_gcm_open, xaes_256_gcm_seal,
 };
-use cloudcookie_server::server::{build_router, AppState, NonceCache};
+use cloudcookie_server::rate_limit::parse_trusted_proxies;
+use cloudcookie_server::server::{
+    build_router, build_router_with_trusted_proxies, AppState, NonceCache,
+};
 use cloudcookie_server::storage::{Storage, StorageError};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -863,4 +866,264 @@ async fn test_conditional_get_if_none_match_version() {
     assert_eq!(body["version"], 1);
     assert_eq!(body["encrypted"], enc1);
     assert!(body.get("not_modified").is_none());
+}
+
+#[tokio::test]
+async fn test_admin_update_client_label() {
+    let (app, _dir, admin_token) = setup_app(false, 0, false, None, None);
+    let root_key = generate_root_key().unwrap();
+    let client_id = derive_client_id(&root_key).unwrap();
+
+    // 1. Register client with initial label
+    let req = Request::builder()
+        .method("POST")
+        .uri("/admin/clients")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "client_id": client_id, "label": "Initial Label" }).to_string(),
+        ))
+        .unwrap();
+    let (status, body) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["client"]["label"], "Initial Label");
+
+    // 2. Update label via PATCH /admin/clients/{client_id}
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(format!("/admin/clients/{client_id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "label": "  Work Laptop  " }).to_string()))
+        .unwrap();
+    let (status, body) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["client"]["label"], "Work Laptop");
+
+    // 3. Verify GET /admin/clients returns updated label
+    let req = Request::builder()
+        .method("GET")
+        .uri("/admin/clients")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["clients"][0]["label"], "Work Laptop");
+
+    // 4. Clear label with null
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(format!("/admin/clients/{client_id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "label": null }).to_string()))
+        .unwrap();
+    let (status, body) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["client"]["label"].is_null());
+
+    // 5. Unknown client returns 404
+    let unknown_id = "0".repeat(64);
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(format!("/admin/clients/{unknown_id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "label": "Nope" }).to_string()))
+        .unwrap();
+    let (status, _) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 6. Invalid client_id returns 400
+    let req = Request::builder()
+        .method("PATCH")
+        .uri("/admin/clients/not-a-valid-id")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "label": "Nope" }).to_string()))
+        .unwrap();
+    let (status, _) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+
+#[tokio::test]
+async fn test_rate_limit_per_client_id_isolated_behind_proxy_and_health_exempt() {
+    let (app, _dir, _admin_token) =
+        setup_app_with_public_mode(false, true, 2, false, None, None);
+    let key_a = generate_root_key().unwrap();
+    let key_b = generate_root_key().unwrap();
+
+    // Client A: 2 valid signed requests succeed (404 since slot 0 is empty)
+    for _ in 0..2 {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(signed_get_body(&key_a, 0, 0)))
+            .unwrap();
+        let (status, _) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    // Client A: 3rd request hits per-client_id limit with Retry-After
+    let req = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(signed_get_body(&key_a, 0, 0)))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = res
+        .headers()
+        .get(header::RETRY_AFTER)
+        .expect("missing Retry-After header")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&retry_after));
+
+    // Client B on the same peer IP (127.0.0.1) still has its own quota
+    for _ in 0..2 {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(signed_get_body(&key_b, 0, 0)))
+            .unwrap();
+        let (status, _) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    // /health is exempt from rate limiting
+    for _ in 0..5 {
+        let req = Request::builder()
+            .method("GET")
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn test_rate_limit_invalid_signature_cannot_lock_out_victim_client_id() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = Arc::new(
+        Storage::load_or_init(dir.path().to_path_buf(), 100, 16, None, None).unwrap(),
+    );
+    let admin_token = "test-admin-secret-token-12345".to_string();
+    let state = AppState {
+        storage,
+        admin_token: Arc::new(admin_token.clone()),
+        auto_register_pending: false,
+        public_mode: true,
+        max_body_bytes: 1024 * 1024,
+        auth_window_secs: 300,
+        enable_nonce_cache: false,
+        nonce_cache: NonceCache::new(),
+    };
+    let trusted = parse_trusted_proxies(&["127.0.0.1/32".to_string()]).unwrap();
+    let app = build_router_with_trusted_proxies(state, 2, trusted);
+
+    let victim_key = generate_root_key().unwrap();
+    let victim_id = derive_client_id(&victim_key).unwrap();
+
+    // Attacker sends forged-signature requests targeting victim_id from 203.0.113.9
+    for expected in [StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED, StatusCode::TOO_MANY_REQUESTS] {
+        let bad_body = json!({
+            "action": "get",
+            "client_id": victim_id,
+            "slot": 0,
+            "timestamp": Utc::now().timestamp(),
+            "nonce": generate_request_nonce().unwrap(),
+            "signature": "00".repeat(64),
+        })
+        .to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", "203.0.113.9")
+            .body(Body::from(bad_body))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), expected);
+    }
+
+    // Legitimate victim from 198.51.100.1 is unaffected (404 since slot 0 is empty)
+    let req = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", "198.51.100.1")
+        .body(Body::from(signed_get_body(&victim_key, 0, 0)))
+        .unwrap();
+    let (status, _) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_rate_limit_trusted_proxy_headers_on_admin_routes() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = Arc::new(
+        Storage::load_or_init(dir.path().to_path_buf(), 100, 16, None, None).unwrap(),
+    );
+    let admin_token = "test-admin-secret-token-12345".to_string();
+    let state = AppState {
+        storage,
+        admin_token: Arc::new(admin_token.clone()),
+        auto_register_pending: false,
+        public_mode: false,
+        max_body_bytes: 1024 * 1024,
+        auth_window_secs: 300,
+        enable_nonce_cache: false,
+        nonce_cache: NonceCache::new(),
+    };
+    let trusted = parse_trusted_proxies(&["127.0.0.1".to_string()]).unwrap();
+    let app = build_router_with_trusted_proxies(state, 2, trusted);
+
+    // X-Forwarded-For client 1: 2 OK, 3rd -> 429 with Retry-After
+    for expected in [StatusCode::OK, StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        let req = Request::builder()
+            .method("GET")
+            .uri("/admin/clients")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .header("x-forwarded-for", "198.51.100.10, 127.0.0.1")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), expected);
+        if expected == StatusCode::TOO_MANY_REQUESTS {
+            assert!(res.headers().contains_key(header::RETRY_AFTER));
+        }
+    }
+
+    // Different X-Forwarded-For IP still succeeds
+    let req = Request::builder()
+        .method("GET")
+        .uri("/admin/clients")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+        .header("x-forwarded-for", "198.51.100.11")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // CF-Connecting-IP also respected
+    for expected in [StatusCode::OK, StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        let req = Request::builder()
+            .method("GET")
+            .uri("/admin/clients")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .header("cf-connecting-ip", "198.51.100.12")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), expected);
+    }
 }

@@ -195,6 +195,7 @@ All `/admin/*` endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 - `POST /admin/clients`: Pre-authorize a client (`{"client_id": "...", "label": "..."}`).
 - `POST /admin/clients/{client_id}/approve`: Approve a pending or revoked client (optional `{"label": "..."}`).
 - `POST /admin/clients/{client_id}/revoke`: Revoke a client.
+- `PATCH /admin/clients/{client_id}`: Update or clear a client's label (`{"label": "..."}` or `{"label": null}`).
 - `DELETE /admin/clients/{client_id}`: Delete a client and all its slot data.
 
 ---

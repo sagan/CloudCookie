@@ -12,9 +12,14 @@ import (
 )
 
 type mockProvider struct {
-	slots     []cloudcookie.SlotSummary
-	data      map[uint32]*cloudcookie.SlotDataPayload
-	bookmarks *cloudcookie.BookmarkSlotPayload
+	defaultSlot uint32
+	slots       []cloudcookie.SlotSummary
+	data        map[uint32]*cloudcookie.SlotDataPayload
+	bookmarks   *cloudcookie.BookmarkSlotPayload
+}
+
+func (m *mockProvider) DefaultSlot() uint32 {
+	return m.defaultSlot
 }
 
 func (m *mockProvider) ListSlots(_ context.Context, _ bool) ([]cloudcookie.SlotSummary, error) {
@@ -244,5 +249,109 @@ func TestServeStdioLifecycleAndTools(t *testing.T) {
 	}
 	if len(metaResResp.Result.Contents) != 1 || !strings.Contains(metaResResp.Result.Contents[0].Text, "MacIntel") {
 		t.Fatalf("unexpected meta resource output: %+v", metaResResp.Result)
+	}
+}
+
+func float64Ptr(v float64) *float64 {
+	return &v
+}
+
+func TestGetCookiesMultiSlotFreshness(t *testing.T) {
+	mp := &mockProvider{
+		slots: []cloudcookie.SlotSummary{
+			{Slot: 1, Name: "NewestOverallNoTarget", UpdatedAt: 9000, Version: 1},
+			{Slot: 2, Name: "HasCdnAndOlderSid", UpdatedAt: 2000, Version: 1},
+			{Slot: 3, Name: "OlderOverallNewerSid", UpdatedAt: 1000, Version: 1},
+			{Slot: 4, Name: "CdnOnlyHugeExp", UpdatedAt: 8000, Version: 1},
+		},
+		data: map[uint32]*cloudcookie.SlotDataPayload{
+			1: {
+				SchemaVersion: 1,
+				Slot:          1,
+				InstanceName:  "NewestOverallNoTarget",
+				UpdatedAt:     9000,
+				Cookies: map[string][]cloudcookie.SerializedCookie{
+					"other.com": {{Name: "x", Value: "1", Domain: "other.com", Path: "/", ExpirationDate: float64Ptr(9999999999)}},
+				},
+			},
+			2: {
+				SchemaVersion: 1,
+				Slot:          2,
+				InstanceName:  "HasCdnAndOlderSid",
+				UpdatedAt:     2000,
+				Cookies: map[string][]cloudcookie.SerializedCookie{
+					"target.com": {
+						{Name: "cf_clearance", Value: "cf2", Domain: ".target.com", Path: "/", ExpirationDate: float64Ptr(9999999999)},
+						{Name: "sid", Value: "s2", Domain: ".target.com", Path: "/", ExpirationDate: float64Ptr(2000000000)},
+					},
+				},
+			},
+			3: {
+				SchemaVersion: 1,
+				Slot:          3,
+				InstanceName:  "OlderOverallNewerSid",
+				UpdatedAt:     1000,
+				Cookies: map[string][]cloudcookie.SerializedCookie{
+					"target.com": {
+						{Name: "sid", Value: "s3", Domain: ".target.com", Path: "/", ExpirationDate: float64Ptr(3000000000)},
+					},
+				},
+			},
+			4: {
+				SchemaVersion: 1,
+				Slot:          4,
+				InstanceName:  "CdnOnlyHugeExp",
+				UpdatedAt:     8000,
+				Cookies: map[string][]cloudcookie.SerializedCookie{
+					"cdnonly.com": {
+						{Name: "cf_clearance", Value: "cf4", Domain: ".cdnonly.com", Path: "/", ExpirationDate: float64Ptr(9999999999)},
+					},
+				},
+			},
+		},
+	}
+
+	srv := NewServer(mp, cookies.NewDomainPolicy(nil, nil), "0.1.0-test", nil)
+
+	// 1. No slot & defaultSlot == 0 -> should pick Slot 3 (freshest non-CDN cookie for target.com)
+	res := srv.callGetCookies(context.Background(), json.RawMessage(`{"url":"https://target.com/","format":"json"}`))
+	if res.IsError {
+		t.Fatalf("unexpected error: %+v", res)
+	}
+	var out struct {
+		Slot         uint32 `json:"slot"`
+		InstanceName string `json:"instance_name"`
+		MatchedCount int    `json:"matched_count"`
+	}
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	if out.Slot != 3 || out.InstanceName != "OlderOverallNewerSid" || out.MatchedCount != 1 {
+		t.Fatalf("expected slot 3, got %+v", out)
+	}
+
+	// 2. Explicit slot=2 overrides multi-slot selection
+	resExplicit := srv.callGetCookies(context.Background(), json.RawMessage(`{"url":"https://target.com/","slot":2,"format":"json"}`))
+	if resExplicit.IsError {
+		t.Fatalf("unexpected error: %+v", resExplicit)
+	}
+	if err := json.Unmarshal([]byte(resExplicit.Content[0].Text), &out); err != nil {
+		t.Fatalf("unmarshal explicit result: %v", err)
+	}
+	if out.Slot != 2 {
+		t.Fatalf("expected explicit slot 2, got %+v", out)
+	}
+
+	// 3. Configured defaultSlot > 0 uses defaultSlot directly
+	mp.defaultSlot = 1
+	resDefault := srv.callGetCookies(context.Background(), json.RawMessage(`{"url":"https://target.com/","format":"json"}`))
+	if resDefault.IsError {
+		t.Fatalf("unexpected error: %+v", resDefault)
+	}
+	if err := json.Unmarshal([]byte(resDefault.Content[0].Text), &out); err != nil {
+		t.Fatalf("unmarshal defaultSlot result: %v", err)
+	}
+	if out.Slot != 1 || out.MatchedCount != 0 {
+		t.Fatalf("expected default slot 1 with 0 matched cookies, got %+v", out)
 	}
 }
