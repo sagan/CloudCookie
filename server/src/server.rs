@@ -145,6 +145,8 @@ pub struct SyncRequest {
     #[serde(default)]
     pub expected_version: Option<u64>,
     #[serde(default)]
+    pub if_none_match_version: Option<u64>,
+    #[serde(default)]
     pub timestamp: Option<i64>,
     #[serde(default)]
     pub nonce: Option<String>,
@@ -565,19 +567,37 @@ async fn handle_sync_inner(state: AppState, req: SyncRequest) -> Response {
                 Some(SlotParam::All) => unreachable!("checked above"),
             };
             match state.storage.get_blob(&req.client_id, slot).await {
-                Ok(Some(blob)) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "ok": true,
-                        "action": "get",
-                        "client_id": req.client_id,
-                        "slot": blob.slot,
-                        "encrypted": blob.encrypted,
-                        "updated_at": blob.updated_at.to_rfc3339(),
-                        "version": blob.version,
-                    })),
-                )
-                    .into_response(),
+                Ok(Some(blob)) => {
+                    if req.if_none_match_version == Some(blob.version) {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "ok": true,
+                                "action": "get",
+                                "client_id": req.client_id,
+                                "slot": blob.slot,
+                                "not_modified": true,
+                                "updated_at": blob.updated_at.to_rfc3339(),
+                                "version": blob.version,
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "ok": true,
+                                "action": "get",
+                                "client_id": req.client_id,
+                                "slot": blob.slot,
+                                "encrypted": blob.encrypted,
+                                "updated_at": blob.updated_at.to_rfc3339(),
+                                "version": blob.version,
+                            })),
+                        )
+                            .into_response()
+                    }
+                }
                 Ok(None) => error_response(
                     StatusCode::NOT_FOUND,
                     "no_data",

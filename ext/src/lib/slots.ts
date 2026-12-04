@@ -23,18 +23,33 @@ export function emptySlot0(): Slot0Payload {
   };
 }
 
+function normalizeSlot0Payload(data: Slot0Payload | undefined): Slot0Payload {
+  return {
+    schema_version: 1,
+    updated_at: data?.updated_at ?? Date.now(),
+    ...(typeof data?.bookmarks_slot === 'number' ? { bookmarks_slot: data.bookmarks_slot } : {}),
+    slots: data?.slots && typeof data.slots === 'object' ? data.slots : {},
+  };
+}
+
 export async function fetchSlot0(
   client: CloudCookieClient,
+  cachedSlot0?: { meta: Slot0Payload; version: number },
 ): Promise<{ meta: Slot0Payload; version: number }> {
   try {
+    if (
+      cachedSlot0 &&
+      cachedSlot0.version >= 1 &&
+      typeof client.getSlotConditional === 'function'
+    ) {
+      const res = await client.getSlotConditional<Slot0Payload>(0, cachedSlot0.version);
+      if (res.notModified) {
+        return { meta: cachedSlot0.meta, version: res.version };
+      }
+      return { meta: normalizeSlot0Payload(res.data), version: res.version };
+    }
     const res = await client.getSlot<Slot0Payload>(0);
-    const meta: Slot0Payload = {
-      schema_version: 1,
-      updated_at: res.data?.updated_at ?? Date.now(),
-      ...(typeof res.data?.bookmarks_slot === 'number' ? { bookmarks_slot: res.data.bookmarks_slot } : {}),
-      slots: res.data?.slots && typeof res.data.slots === 'object' ? res.data.slots : {},
-    };
-    return { meta, version: res.version };
+    return { meta: normalizeSlot0Payload(res.data), version: res.version };
   } catch (err) {
     if (err instanceof ApiError && err.code === 'no_data') {
       const highestSeen =
@@ -54,12 +69,18 @@ export async function fetchSlot0(
   }
 }
 
-export async function fetchSlotsWithServerInfo(client: CloudCookieClient): Promise<{
+export async function fetchSlotsWithServerInfo(
+  client: CloudCookieClient,
+  cachedSlot0?: { meta: Slot0Payload; version: number },
+): Promise<{
   meta: Slot0Payload;
   slot0Version: number;
   serverSlots: Map<number, ListSlotEntry>;
 }> {
-  const [listEntries, slot0] = await Promise.all([client.listSlots(), fetchSlot0(client)]);
+  const [listEntries, slot0] = await Promise.all([
+    client.listSlots(),
+    fetchSlot0(client, cachedSlot0),
+  ]);
   const serverSlots = new Map<number, ListSlotEntry>();
   for (const entry of listEntries) {
     if (typeof client.getHighestSeenVersion === 'function') {

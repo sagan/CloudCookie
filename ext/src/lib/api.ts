@@ -203,18 +203,53 @@ export class CloudCookieClient {
     updated_at: string;
     data: T;
   }> {
+    const res = await this.getSlotConditional<T>(slot);
+    if (res.notModified) {
+      throw new ApiError(200, 'protocol_mismatch', 'Unexpected not_modified response');
+    }
+    return {
+      slot: res.slot,
+      version: res.version,
+      updated_at: res.updated_at,
+      data: res.data,
+    };
+  }
+
+  async getSlotConditional<T = unknown>(
+    slot: number,
+    knownVersion?: number,
+  ): Promise<
+    | {
+        slot: number;
+        version: number;
+        updated_at: string;
+        notModified: true;
+      }
+    | {
+        slot: number;
+        version: number;
+        updated_at: string;
+        notModified: false;
+        data: T;
+      }
+  > {
+    const hasKnownVersion =
+      knownVersion !== undefined && Number.isInteger(knownVersion) && knownVersion >= 1;
+
     const res = await this.postSync<{
       ok: true;
       action: 'get';
       client_id: string;
       slot: number;
-      encrypted: string;
+      encrypted?: string;
+      not_modified?: boolean;
       updated_at: string;
       version: number;
     }>('get', (timestamp, nonce) => ({
       action: 'get',
       client_id: this.clientId,
       slot,
+      ...(hasKnownVersion ? { if_none_match_version: knownVersion } : {}),
       timestamp,
       nonce,
       signature: signSyncRequest({
@@ -247,6 +282,26 @@ export class CloudCookieClient {
       );
     }
 
+    if (res.not_modified === true) {
+      if (!hasKnownVersion || res.version !== knownVersion) {
+        throw new ApiError(
+          200,
+          'protocol_mismatch',
+          'Server returned not_modified with mismatched or unrequested version',
+        );
+      }
+      return {
+        slot,
+        version: res.version,
+        updated_at: res.updated_at,
+        notModified: true,
+      };
+    }
+
+    if (typeof res.encrypted !== 'string' || !res.encrypted) {
+      throw new ApiError(200, 'protocol_mismatch', 'Response encrypted payload is missing');
+    }
+
     // AAD must use locally derived clientId and requested slot
     const plaintext = decryptSlot(this.keys.kEnc, this.clientId, slot, res.version, res.encrypted);
     const data = JSON.parse(plaintext) as T;
@@ -259,6 +314,7 @@ export class CloudCookieClient {
       slot,
       version: res.version,
       updated_at: res.updated_at,
+      notModified: false,
       data,
     };
   }

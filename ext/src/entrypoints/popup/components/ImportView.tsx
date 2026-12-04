@@ -1,14 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, CloudCookieClient } from '../../../lib/api';
+import type { CachedSlotEntry } from '../../../lib/cache';
 import {
   COOKIE_EXPORT_FORMATS,
   collectCookiesForDomains,
   formatCookiesForExport,
   type CookieExportFormat,
 } from '../../../lib/cookieExport';
-import { importCookies } from '../../../lib/cookies';
+import { collectLocalCookies, importCookies } from '../../../lib/cookies';
+import { selectSlotsForImportTab } from '../../../lib/cookieFreshness';
 import { filterDomainsForMode, getBaseDomain } from '../../../lib/domains';
-import { fetchSlotCookies } from '../../../lib/slots';
 import type { ListSlotEntry, Slot0Payload, SlotDataPayload } from '../../../lib/types';
 import { CopyCookieButton } from './CopyCookieButton';
 
@@ -18,9 +19,11 @@ interface ImportViewProps {
   client: CloudCookieClient;
   meta: Slot0Payload;
   serverSlots: Map<number, ListSlotEntry>;
+  cachedSlots: Record<string, CachedSlotEntry>;
   currentSlot: number;
   activeHostname: string | null;
-  onRefreshSlots: () => Promise<void>;
+  blacklistDomains?: string[];
+  onRevalidateSlot: (slot: number) => Promise<CachedSlotEntry | null>;
 }
 
 async function copyTextToClipboard(text: string): Promise<void> {
@@ -47,23 +50,30 @@ async function copyTextToClipboard(text: string): Promise<void> {
   }
 }
 
+const EMPTY_BLACKLIST: string[] = [];
+
 export const ImportView: React.FC<ImportViewProps> = ({
-  client,
   meta,
   serverSlots,
+  cachedSlots,
   currentSlot,
   activeHostname,
-  onRefreshSlots,
+  blacklistDomains = EMPTY_BLACKLIST,
+  onRevalidateSlot,
 }) => {
   const [mode, setMode] = useState<ImportMode>('base_domain');
   const [selectedSlot, setSelectedSlot] = useState<number | null>(null);
-  const [slotData, setSlotData] = useState<SlotDataPayload | null>(null);
+  const [selfSlotData, setSelfSlotData] = useState<SlotDataPayload | null>(null);
+  const [localCookieDomains, setLocalCookieDomains] = useState<string[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [importing, setImporting] = useState(false);
   const [search, setSearch] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [actionResult, setActionResult] = useState<string | null>(null);
   const [openCopyMenuId, setOpenCopyMenuId] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const cachedSlotsRef = useRef(cachedSlots);
+  cachedSlotsRef.current = cachedSlots;
 
   const visibleSlots = useMemo(
     () =>
@@ -75,6 +85,13 @@ export const ImportView: React.FC<ImportViewProps> = ({
 
   const isSelfSlot = selectedSlot === currentSlot;
 
+  const slotData: SlotDataPayload | null = useMemo(() => {
+    if (selectedSlot === null) return null;
+    if (selectedSlot === currentSlot) return selfSlotData;
+    const cached = cachedSlots[String(selectedSlot)];
+    return cached ? (cached.data as SlotDataPayload) : null;
+  }, [selectedSlot, currentSlot, selfSlotData, cachedSlots]);
+
   const baseDomain = useMemo(
     () => (activeHostname ? getBaseDomain(activeHostname) : null),
     [activeHostname],
@@ -82,51 +99,116 @@ export const ImportView: React.FC<ImportViewProps> = ({
 
   const loadSlot = useCallback(
     async (slot: number) => {
+      const seq = ++loadSeqRef.current;
       setSelectedSlot(slot);
-      setSlotData(null);
       setError(null);
       setActionResult(null);
       setOpenCopyMenuId(null);
-      setLoading(true);
+
+      const isSelf = slot === currentSlot;
+      const hasCached = !isSelf && Boolean(cachedSlotsRef.current[String(slot)]);
+
+      if (isSelf) {
+        setSelfSlotData(null);
+        setLoading(true);
+      } else if (!hasCached) {
+        setLoading(true);
+      } else {
+        setLoading(false);
+      }
+
       try {
-        const res = await fetchSlotCookies(client, slot);
-        setSlotData(res.payload);
+        const entry = await onRevalidateSlot(slot);
+        if (seq !== loadSeqRef.current) return;
+        if (isSelf) {
+          setSelfSlotData(entry ? (entry.data as SlotDataPayload) : null);
+        }
+        if (!entry) {
+          setError('This slot has not uploaded any cookies yet.');
+        }
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         if (err instanceof ApiError && err.code === 'no_data') {
           setError('This slot has not uploaded any cookies yet.');
-        } else {
+        } else if (!hasCached) {
           setError(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        setLoading(false);
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [client],
+    [currentSlot, onRevalidateSlot],
   );
 
-  // Auto-select the best available source slot on open (prefer other slots for importing, else self)
   useEffect(() => {
-    if (visibleSlots.length === 0) {
+    let cancelled = false;
+    void collectLocalCookies(blacklistDomains)
+      .then((res) => {
+        if (!cancelled) {
+          setLocalCookieDomains(Object.keys(res.cookies));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLocalCookieDomains([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [blacklistDomains]);
+
+  const { displayedSlots, latestSlotId } = useMemo(
+    () =>
+      selectSlotsForImportTab({
+        visibleSlots,
+        cachedSlots,
+        serverSlots,
+        currentSlot,
+        mode,
+        activeHostname,
+        selfPayload: selfSlotData,
+        selfDomains: localCookieDomains,
+      }),
+    [
+      visibleSlots,
+      cachedSlots,
+      serverSlots,
+      currentSlot,
+      mode,
+      activeHostname,
+      selfSlotData,
+      localCookieDomains,
+    ],
+  );
+
+  const lastAutoModeRef = useRef<ImportMode | null>(null);
+
+  // Auto-select the best ("latest") source slot when opening or switching tabs
+  useEffect(() => {
+    if (displayedSlots.length === 0) {
+      lastAutoModeRef.current = mode;
       setSelectedSlot(null);
-      setSlotData(null);
+      setSelfSlotData(null);
+      setError(null);
       return;
     }
-    const stillValid = selectedSlot !== null && visibleSlots.some((s) => s.slot === selectedSlot);
-    if (!stillValid) {
-      const otherSlots = visibleSlots.filter((s) => s.slot !== currentSlot);
-      const candidates = otherSlots.length > 0 ? otherSlots : visibleSlots;
-      const slotsWithData = candidates.filter((s) => serverSlots.has(s.slot));
-      const preferred =
-        slotsWithData.sort((a, b) => {
-          const tA = Date.parse(serverSlots.get(a.slot)?.updated_at ?? '') || 0;
-          const tB = Date.parse(serverSlots.get(b.slot)?.updated_at ?? '') || 0;
-          return tB - tA;
-        })[0] ?? candidates[0];
-      if (preferred) {
-        void loadSlot(preferred.slot);
+    const modeChanged = lastAutoModeRef.current !== mode;
+    const stillValid =
+      selectedSlot !== null && displayedSlots.some((s) => s.slot === selectedSlot);
+
+    if (modeChanged || !stillValid) {
+      lastAutoModeRef.current = mode;
+      const preferredSlot = latestSlotId ?? displayedSlots[0]?.slot ?? null;
+      if (preferredSlot !== null && preferredSlot !== selectedSlot) {
+        void loadSlot(preferredSlot);
+      } else if (preferredSlot !== null && modeChanged) {
+        void loadSlot(preferredSlot);
       }
     }
-  }, [visibleSlots, currentSlot, serverSlots, selectedSlot, loadSlot]);
+  }, [displayedSlots, latestSlotId, mode, selectedSlot, loadSlot]);
 
   const modeDomainKeys = useMemo(() => {
     if (!slotData?.cookies) return [];
@@ -191,66 +273,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between">
-        <span className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-300">
-          Import From Slot
-        </span>
-        <button
-          type="button"
-          onClick={() => {
-            setError(null);
-            void onRefreshSlots().catch((err) => {
-              setError(err instanceof Error ? err.message : String(err));
-            });
-          }}
-          className="text-xs text-blue-600 dark:text-blue-400 hover:underline font-medium"
-        >
-          Refresh List
-        </button>
-      </div>
-
-      {visibleSlots.length === 0 ? (
-        <div className="p-4 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-center text-xs text-slate-500 dark:text-slate-400">
-          No browser slots found.
-        </div>
-      ) : (
-        <div className="flex flex-wrap gap-1.5">
-          {visibleSlots.map((s) => {
-            const active = selectedSlot === s.slot;
-            const hasData = serverSlots.has(s.slot);
-            const isSelf = s.slot === currentSlot;
-            return (
-              <button
-                key={s.slot}
-                type="button"
-                onClick={() => void loadSlot(s.slot)}
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                  active
-                    ? 'bg-blue-600 text-white border-blue-600'
-                    : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 hover:border-blue-400'
-                } ${!hasData ? 'opacity-60' : ''}`}
-              >
-                <span>
-                  #{s.slot} {s.name}
-                </span>
-                {isSelf && (
-                  <span
-                    className={`px-1 py-0.5 text-[10px] leading-none rounded font-semibold ${
-                      active
-                        ? 'bg-blue-500 text-white'
-                        : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    self
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Mode Switcher */}
+      {/* Mode Switcher (Tab Bar on top) */}
       {visibleSlots.length > 0 && (
         <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-200/80 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-medium">
           <button
@@ -295,6 +318,66 @@ export const ImportView: React.FC<ImportViewProps> = ({
           >
             All
           </button>
+        </div>
+      )}
+
+      {/* Slot Bar below Tab Bar */}
+      {visibleSlots.length === 0 ? (
+        <div className="p-4 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-center text-xs text-slate-500 dark:text-slate-400">
+          No browser slots found.
+        </div>
+      ) : displayedSlots.length === 0 ? (
+        <div className="p-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-center text-xs text-slate-500 dark:text-slate-400">
+          {!activeHostname
+            ? 'Open an http(s) page to see slots with cookies for this site, or switch to All.'
+            : `No other slots have cookies for ${targetLabel} yet.`}
+        </div>
+      ) : (
+        <div className="flex flex-wrap gap-1.5">
+          {displayedSlots.map((s) => {
+            const active = selectedSlot === s.slot;
+            const hasData = serverSlots.has(s.slot) || Boolean(cachedSlots[String(s.slot)]);
+            const isSelf = s.slot === currentSlot;
+            const isLatest = s.slot === latestSlotId;
+            return (
+              <button
+                key={s.slot}
+                type="button"
+                onClick={() => void loadSlot(s.slot)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                  active
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 hover:border-blue-400'
+                } ${!hasData ? 'opacity-60' : ''}`}
+              >
+                <span>
+                  #{s.slot} {s.name}
+                </span>
+                {isLatest && (
+                  <span
+                    className={`px-1 py-0.5 text-[10px] leading-none rounded font-semibold ${
+                      active
+                        ? 'bg-emerald-400/30 text-white'
+                        : 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300'
+                    }`}
+                  >
+                    latest
+                  </span>
+                )}
+                {isSelf && (
+                  <span
+                    className={`px-1 py-0.5 text-[10px] leading-none rounded font-semibold ${
+                      active
+                        ? 'bg-blue-500 text-white'
+                        : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    self
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
 

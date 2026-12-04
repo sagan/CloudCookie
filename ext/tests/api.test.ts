@@ -203,4 +203,67 @@ describe('CloudCookieClient rollback protection', () => {
       },
     );
   });
+
+  it('supports conditional GET with if_none_match_version and validates not_modified', async () => {
+    const store = createMemoryVersionStore();
+    const client = new CloudCookieClient('https://example.com', TEST_ROOT_KEY_A, store);
+    const keys = deriveKeys(TEST_ROOT_KEY_A);
+    const encV2 = encryptSlot(keys.kEnc, keys.clientId, 1, 2, JSON.stringify({ hello: 'v2' }));
+
+    await withMockFetch(
+      (req) => {
+        if (req.if_none_match_version === 2) {
+          return {
+            ok: true,
+            action: 'get',
+            client_id: req.client_id,
+            slot: 1,
+            not_modified: true,
+            version: 2,
+            updated_at: '2026-01-01T00:02:00Z',
+          };
+        }
+        return {
+          ok: true,
+          action: 'get',
+          client_id: req.client_id,
+          slot: 1,
+          version: 2,
+          updated_at: '2026-01-01T00:02:00Z',
+          encrypted: encV2,
+        };
+      },
+      async () => {
+        // Stale knownVersion=1 -> receives full data
+        const full = await client.getSlotConditional<{ hello: string }>(1, 1);
+        assert.equal(full.notModified, false);
+        if (!full.notModified) {
+          assert.equal(full.data.hello, 'v2');
+        }
+
+        // Matching knownVersion=2 -> receives notModified=true without encrypted payload
+        const cached = await client.getSlotConditional<{ hello: string }>(1, 2);
+        assert.equal(cached.notModified, true);
+        assert.equal(cached.version, 2);
+      },
+    );
+
+    await withMockFetch(
+      (req) => ({
+        ok: true,
+        action: 'get',
+        client_id: req.client_id,
+        slot: 1,
+        not_modified: true,
+        version: 3,
+        updated_at: '2026-01-01T00:03:00Z',
+      }),
+      async () => {
+        await assert.rejects(
+          () => client.getSlotConditional(1, 2),
+          (err: unknown) => err instanceof ApiError && err.code === 'protocol_mismatch',
+        );
+      },
+    );
+  });
 });

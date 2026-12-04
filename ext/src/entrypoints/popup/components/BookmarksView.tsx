@@ -1,18 +1,25 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import browser from 'webextension-polyfill';
 import { CloudCookieClient } from '../../../lib/api';
 import { importBookmarks } from '../../../lib/bookmarks';
-import { fetchBookmarksSlot } from '../../../lib/slots';
+import type { CachedSlotEntry } from '../../../lib/cache';
+import { findBookmarksSlotId } from '../../../lib/slots';
 import type {
   BookmarkSlotPayload,
   BookmarksUploadResult,
   LocalState,
   SerializedBookmarkNode,
+  Slot0Payload,
 } from '../../../lib/types';
 
 interface BookmarksViewProps {
   client: CloudCookieClient;
+  meta: Slot0Payload;
   localState: LocalState;
+  cachedSlots: Record<string, CachedSlotEntry>;
+  forceRefreshing: boolean;
+  onRevalidateBookmarks: (slot: number) => Promise<CachedSlotEntry | null>;
+  onForceRefresh: () => Promise<void>;
   onBookmarksUploaded: () => Promise<void>;
   onOpenSettings: () => void;
 }
@@ -44,16 +51,15 @@ function flattenBookmarks(
 }
 
 export const BookmarksView: React.FC<BookmarksViewProps> = ({
-  client,
+  meta,
   localState,
+  cachedSlots,
+  forceRefreshing,
+  onRevalidateBookmarks,
+  onForceRefresh,
   onBookmarksUploaded,
   onOpenSettings,
 }) => {
-  const [remoteSlot, setRemoteSlot] = useState<{
-    slot: number;
-    version: number;
-    payload: BookmarkSlotPayload;
-  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -61,22 +67,42 @@ export const BookmarksView: React.FC<BookmarksViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [actionResult, setActionResult] = useState<string | null>(null);
 
-  const loadRemoteBookmarks = useCallback(async () => {
-    setLoading(true);
+  const bookmarksSlotId = useMemo(() => findBookmarksSlotId(meta), [meta]);
+
+  const remoteSlot = useMemo(() => {
+    if (bookmarksSlotId === null) return null;
+    const cached = cachedSlots[String(bookmarksSlotId)];
+    if (!cached) return null;
+    return {
+      slot: cached.slot,
+      version: cached.version,
+      payload: cached.data as BookmarkSlotPayload,
+    };
+  }, [bookmarksSlotId, cachedSlots]);
+
+  const hasCachedRef = useRef(false);
+  hasCachedRef.current = remoteSlot !== null;
+
+  const revalidateBookmarks = useCallback(async () => {
+    if (bookmarksSlotId === null) return;
+    if (!hasCachedRef.current) {
+      setLoading(true);
+    }
     setError(null);
     try {
-      const res = await fetchBookmarksSlot(client);
-      setRemoteSlot(res ? { slot: res.slot, version: res.version, payload: res.payload } : null);
+      await onRevalidateBookmarks(bookmarksSlotId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!hasCachedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setLoading(false);
     }
-  }, [client]);
+  }, [bookmarksSlotId, onRevalidateBookmarks]);
 
   useEffect(() => {
-    void loadRemoteBookmarks();
-  }, [loadRemoteBookmarks]);
+    void revalidateBookmarks();
+  }, [revalidateBookmarks]);
 
   const flatBookmarks = useMemo(() => {
     if (!remoteSlot?.payload?.roots) return [];
@@ -109,7 +135,6 @@ export const BookmarksView: React.FC<BookmarksViewProps> = ({
         setActionResult(
           `Uploaded ${res.bookmarkCount ?? 0} bookmarks (${res.folderCount ?? 0} folders) to slot #${res.slot ?? '?'} · v${res.version ?? '?'}`,
         );
-        await loadRemoteBookmarks();
       } else {
         setError(res?.error || 'Bookmark upload failed');
       }
@@ -197,11 +222,16 @@ export const BookmarksView: React.FC<BookmarksViewProps> = ({
         </span>
         <button
           type="button"
-          onClick={() => void loadRemoteBookmarks()}
-          disabled={loading}
+          onClick={() => {
+            setError(null);
+            void onForceRefresh().catch((err) => {
+              setError(err instanceof Error ? err.message : String(err));
+            });
+          }}
+          disabled={forceRefreshing || loading}
           className="text-xs text-blue-600 dark:text-blue-400 hover:underline font-medium disabled:opacity-60"
         >
-          {loading ? 'Loading...' : 'Refresh'}
+          {forceRefreshing ? 'Refreshing...' : 'Force Refresh'}
         </button>
       </div>
 

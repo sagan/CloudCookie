@@ -796,3 +796,71 @@ fn test_advisory_file_lock_prevents_concurrent_instances() {
         "storage should acquire lock again after previous instance is dropped"
     );
 }
+
+#[tokio::test]
+async fn test_conditional_get_if_none_match_version() {
+    let (app, _dir, _admin_token) =
+        setup_app_with_public_mode(true, true, 0, false, None, None);
+    let root_key = generate_root_key().unwrap();
+
+    // Upload slot 1 (version 1)
+    let enc1 = encrypt_payload(&root_key, 1, 1, b"slot1-v1").unwrap();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(signed_update_body(&root_key, 1, 0, &enc1)))
+        .unwrap();
+    let (status, body) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["version"], 1);
+
+    // 1. Legacy GET (without if_none_match_version) returns full encrypted payload
+    let req = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(signed_get_body(&root_key, 1, 0)))
+        .unwrap();
+    let (status, body) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["encrypted"], enc1);
+    assert!(body.get("not_modified").is_none());
+
+    // 2. Conditional GET with matching if_none_match_version=1 returns metadata only
+    let mut cond_match: serde_json::Value =
+        serde_json::from_str(&signed_get_body(&root_key, 1, 0)).unwrap();
+    cond_match["if_none_match_version"] = json!(1);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(cond_match.to_string()))
+        .unwrap();
+    let (status, body) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["action"], "get");
+    assert_eq!(body["slot"], 1);
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["not_modified"], true);
+    assert!(body["updated_at"].as_str().is_some());
+    assert!(body.get("encrypted").is_none());
+
+    // 3. Conditional GET with stale if_none_match_version=0 returns full encrypted payload
+    let mut cond_stale: serde_json::Value =
+        serde_json::from_str(&signed_get_body(&root_key, 1, 0)).unwrap();
+    cond_stale["if_none_match_version"] = json!(0);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(cond_stale.to_string()))
+        .unwrap();
+    let (status, body) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["encrypted"], enc1);
+    assert!(body.get("not_modified").is_none());
+}

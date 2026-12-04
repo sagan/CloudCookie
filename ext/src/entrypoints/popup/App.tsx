@@ -1,11 +1,20 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import browser from 'webextension-polyfill';
 import { ApiError, CloudCookieClient, normalizeServerUrl } from '../../lib/api';
+import {
+  getScopedCache,
+  removeCachedSlot,
+  revalidateAllSlots,
+  revalidateSingleSlot,
+  serverSlotsListToMap,
+  updateScopedCacheMeta,
+  type CachedSlotEntry,
+  type CachedSlotPayload,
+} from '../../lib/cache';
 import { extractHostnameFromUrl } from '../../lib/domains';
 import { isValidRootKey } from '../../lib/crypto';
 import {
   createNewSlot,
-  fetchSlotsWithServerInfo,
   renameSlot,
 } from '../../lib/slots';
 import {
@@ -48,6 +57,12 @@ const App: React.FC = () => {
 
   const [meta, setMeta] = useState<Slot0Payload>({ schema_version: 1, updated_at: 0, slots: {} });
   const [serverSlots, setServerSlots] = useState<Map<number, ListSlotEntry>>(new Map());
+  const [cachedSlots, setCachedSlots] = useState<Record<string, CachedSlotEntry>>({});
+  const [revalidating, setRevalidating] = useState(false);
+  const [forceRefreshing, setForceRefreshing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [lastRevalidatedAt, setLastRevalidatedAt] = useState<number | null>(null);
+  const revalidateSeqRef = useRef(0);
   const [uploading, setUploading] = useState(false);
   const [uploadBanner, setUploadBanner] = useState<string | null>(null);
   const [activeHostname, setActiveHostname] = useState<string | null>(null);
@@ -61,10 +76,92 @@ const App: React.FC = () => {
     }
   }, [syncSettings]);
 
+  const handleAuthApiError = useCallback((err: unknown): boolean => {
+    if (err instanceof ApiError) {
+      if (err.code === 'client_pending_approval') {
+        setAuthStatus('pending');
+        setAuthMessage(err.message);
+        setScreen('setup');
+        return true;
+      }
+      if (err.code === 'client_unauthorized') {
+        setAuthStatus('unauthorized');
+        setAuthMessage(err.message);
+        setScreen('setup');
+        return true;
+      }
+      if (err.code === 'client_revoked') {
+        setAuthStatus('revoked');
+        setAuthMessage(err.message);
+        setScreen('setup');
+        return true;
+      }
+    }
+    return false;
+  }, []);
+
+  const revalidateFromServer = useCallback(
+    async (
+      targetClient: CloudCookieClient,
+      usingSlot: number | null,
+      options: { force: boolean; throwOnError?: boolean },
+    ) => {
+      const seq = ++revalidateSeqRef.current;
+      setRevalidating(true);
+      if (options.force) {
+        setForceRefreshing(true);
+      }
+      setSyncError(null);
+      try {
+        const res = await revalidateAllSlots(targetClient, {
+          excludeSlot: usingSlot,
+          force: options.force,
+        });
+        if (seq !== revalidateSeqRef.current) return;
+
+        setMeta(res.meta);
+        setServerSlots(res.serverSlots);
+        setCachedSlots(res.cache.slots);
+        setLastRevalidatedAt(res.cache.lastRevalidatedAt);
+        setAuthStatus('idle');
+        setAuthMessage(null);
+
+        if (usingSlot) {
+          const currentMetaEntry = res.meta.slots[String(usingSlot)];
+          if (currentMetaEntry?.deleted) {
+            await clearSlotBinding();
+            setLocalState(await getLocalState());
+            setScreen('slot_select');
+          }
+        }
+      } catch (err) {
+        if (seq !== revalidateSeqRef.current) return;
+        if (handleAuthApiError(err)) {
+          if (options.throwOnError) throw err;
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        setSyncError(msg);
+        if (options.throwOnError) {
+          throw err;
+        }
+      } finally {
+        if (seq === revalidateSeqRef.current) {
+          setRevalidating(false);
+          if (options.force) {
+            setForceRefreshing(false);
+          }
+        }
+      }
+    },
+    [handleAuthApiError],
+  );
+
   const connectAndFetchSlots = useCallback(
     async (url: string, key: string, currentUsingSlot: number | null) => {
       setAuthStatus('checking');
       setAuthMessage(null);
+      setSyncError(null);
       try {
         const c = new CloudCookieClient(url, key);
         const prevSync = await getSyncSettings();
@@ -91,15 +188,19 @@ const App: React.FC = () => {
         await saveSyncSettings({ server_url: c.serverUrl, root_key: key });
         setSyncSettings({ server_url: c.serverUrl, root_key: key });
 
-        const { meta: fetchedMeta, serverSlots: fetchedServerSlots } =
-          await fetchSlotsWithServerInfo(c);
+        const res = await revalidateAllSlots(c, {
+          excludeSlot: effectiveUsingSlot,
+          force: true,
+        });
 
-        setMeta(fetchedMeta);
-        setServerSlots(fetchedServerSlots);
+        setMeta(res.meta);
+        setServerSlots(res.serverSlots);
+        setCachedSlots(res.cache.slots);
+        setLastRevalidatedAt(res.cache.lastRevalidatedAt);
         setAuthStatus('idle');
 
         const currentMetaEntry = effectiveUsingSlot
-          ? fetchedMeta.slots[String(effectiveUsingSlot)]
+          ? res.meta.slots[String(effectiveUsingSlot)]
           : undefined;
 
         if (effectiveUsingSlot && currentMetaEntry && !currentMetaEntry.deleted) {
@@ -153,18 +254,71 @@ const App: React.FC = () => {
         return;
       }
 
-      await connectAndFetchSlots(sync.server_url, sync.root_key, local.using_slot);
+      let c: CloudCookieClient;
+      try {
+        c = new CloudCookieClient(sync.server_url, sync.root_key);
+      } catch (err) {
+        setAuthStatus('error');
+        setAuthMessage(err instanceof Error ? err.message : String(err));
+        setScreen('setup');
+        return;
+      }
+
+      const cached = await getScopedCache(c.serverUrl, c.clientId);
+      if (cached.meta) {
+        setMeta(cached.meta);
+        setServerSlots(serverSlotsListToMap(cached.serverSlots));
+        setCachedSlots(cached.slots);
+        setLastRevalidatedAt(cached.lastRevalidatedAt);
+      }
+
+      const currentMetaEntry = local.using_slot
+        ? cached.meta?.slots[String(local.using_slot)]
+        : undefined;
+
+      if (local.using_slot && (!currentMetaEntry || !currentMetaEntry.deleted)) {
+        setScreen('main');
+      } else {
+        if (local.using_slot && currentMetaEntry?.deleted) {
+          await clearSlotBinding();
+          setLocalState(await getLocalState());
+        }
+        setScreen('slot_select');
+      }
+
+      // Stale-while-revalidate in the background without blocking initial UI
+      void revalidateFromServer(c, local.using_slot, { force: false });
     };
     void init();
-  }, [connectAndFetchSlots]);
+  }, [revalidateFromServer]);
 
-  const refreshSlots = async () => {
+  const forceRefreshAll = useCallback(async () => {
     if (!client) return;
-    const { meta: fetchedMeta, serverSlots: fetchedServerSlots } =
-      await fetchSlotsWithServerInfo(client);
-    setMeta(fetchedMeta);
-    setServerSlots(fetchedServerSlots);
-  };
+    await revalidateFromServer(client, localState.using_slot, {
+      force: true,
+      throwOnError: true,
+    });
+  }, [client, localState.using_slot, revalidateFromServer]);
+
+  const revalidateSingleSlotFromServer = useCallback(
+    async <T extends CachedSlotPayload = CachedSlotPayload>(
+      slot: number,
+    ): Promise<CachedSlotEntry<T> | null> => {
+      if (!client) return null;
+      try {
+        const res = await revalidateSingleSlot<T>(client, slot, {
+          excludeSlot: localState.using_slot,
+        });
+        setCachedSlots(res.cache.slots);
+        setSyncError(null);
+        return res.entry;
+      } catch (err) {
+        if (handleAuthApiError(err)) return null;
+        throw err;
+      }
+    },
+    [client, localState.using_slot, handleAuthApiError],
+  );
 
   const triggerUploadNow = async () => {
     setUploading(true);
@@ -209,6 +363,10 @@ const App: React.FC = () => {
       last_cookie_count: null,
       last_domain_count: null,
     });
+    if (client) {
+      const nextCache = await removeCachedSlot(client.serverUrl, client.clientId, slot);
+      setCachedSlots(nextCache.slots);
+    }
     setLocalState(await getLocalState());
     setUploadBanner(null);
     setScreen('main');
@@ -220,6 +378,11 @@ const App: React.FC = () => {
     await browser.runtime.sendMessage({ type: 'INVALIDATE_UPLOADS' }).catch(() => {});
     const res = await createNewSlot(client, name);
     setMeta(res.meta);
+    const nextCache = await updateScopedCacheMeta(client.serverUrl, client.clientId, {
+      meta: res.meta,
+      excludeSlot: res.slot,
+    });
+    setCachedSlots(nextCache.slots);
     await saveLocalState({
       using_slot: res.slot,
       using_slot_name: name,
@@ -247,6 +410,7 @@ const App: React.FC = () => {
     if (!client || !localState.using_slot) return;
     const updatedMeta = await renameSlot(client, localState.using_slot, newName);
     setMeta(updatedMeta);
+    await updateScopedCacheMeta(client.serverUrl, client.clientId, { meta: updatedMeta });
     await saveLocalState({ using_slot_name: newName });
     setLocalState(await getLocalState());
   };
@@ -268,6 +432,14 @@ const App: React.FC = () => {
       nextServerSlots.set(entry.slot, entry);
     }
     setServerSlots(nextServerSlots);
+
+    await removeCachedSlot(client.serverUrl, client.clientId, slot);
+    const nextCache = await updateScopedCacheMeta(client.serverUrl, client.clientId, {
+      meta: res.meta,
+      serverSlots: refreshedSlots,
+      excludeSlot: localState.using_slot === slot ? null : localState.using_slot,
+    });
+    setCachedSlots(nextCache.slots);
 
     if (localState.using_slot === slot) {
       setLocalState(await getLocalState());
@@ -293,6 +465,14 @@ const App: React.FC = () => {
       nextServerSlots.set(entry.slot, entry);
     }
     setServerSlots(nextServerSlots);
+
+    await removeCachedSlot(client.serverUrl, client.clientId, slot);
+    const nextCache = await updateScopedCacheMeta(client.serverUrl, client.clientId, {
+      meta: res.meta,
+      serverSlots: refreshedSlots,
+      excludeSlot: localState.using_slot,
+    });
+    setCachedSlots(nextCache.slots);
   };
 
   const handleDeleteAllData = async () => {
@@ -307,6 +487,9 @@ const App: React.FC = () => {
     setLocalState(DEFAULT_LOCAL_STATE);
     setMeta({ schema_version: 1, updated_at: 0, slots: {} });
     setServerSlots(new Map());
+    setCachedSlots({});
+    setLastRevalidatedAt(null);
+    setSyncError(null);
     setAuthStatus('idle');
     setAuthMessage(null);
     setUploadBanner(null);
@@ -326,15 +509,44 @@ const App: React.FC = () => {
           </div>
         </div>
         {screen === 'main' && localState.using_slot && (
-          <span className="text-xs px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-200 font-medium truncate max-w-[160px]">
-            #{localState.using_slot} {localState.using_slot_name}
-          </span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              disabled={forceRefreshing}
+              onClick={() => void forceRefreshAll().catch(() => {})}
+              title={
+                lastRevalidatedAt
+                  ? `Force sync from server (last synced ${new Date(lastRevalidatedAt).toLocaleTimeString()})`
+                  : 'Force sync from server'
+              }
+              className="px-2 py-1 text-[11px] font-medium rounded-md border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-700/70 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 disabled:opacity-60 shrink-0"
+            >
+              {forceRefreshing ? 'Syncing...' : revalidating ? 'Updating...' : 'Force Refresh'}
+            </button>
+            <span className="text-xs px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-200 font-medium truncate max-w-[130px]">
+              #{localState.using_slot} {localState.using_slot_name}
+            </span>
+          </div>
         )}
       </header>
 
       <main className="flex-1 p-4 space-y-4">
+        {syncError && (screen === 'main' || screen === 'slot_select') && (
+          <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2">
+            <span className="truncate">Sync warning (showing cached): {syncError}</span>
+            <button
+              type="button"
+              disabled={forceRefreshing}
+              onClick={() => void forceRefreshAll().catch(() => {})}
+              className="shrink-0 font-semibold underline hover:no-underline"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
         {screen === 'loading' && (
-          <div className="py-16 text-center text-xs text-slate-500">Connecting to server...</div>
+          <div className="py-16 text-center text-xs text-slate-500">Loading...</div>
         )}
 
         {screen === 'setup' && (
@@ -361,7 +573,7 @@ const App: React.FC = () => {
             onCreateSlot={handleCreateSlot}
             onSoftDeleteSlot={handleSoftDeleteSlot}
             onPurgeTombstoneSlot={handlePurgeTombstoneSlot}
-            onRefresh={refreshSlots}
+            onRefresh={forceRefreshAll}
             onChangeServer={() => setScreen('setup')}
             onCancel={localState.using_slot ? () => setScreen('main') : undefined}
           />
@@ -443,19 +655,26 @@ const App: React.FC = () => {
                 client={client}
                 meta={meta}
                 serverSlots={serverSlots}
+                cachedSlots={cachedSlots}
                 currentSlot={localState.using_slot}
                 activeHostname={activeHostname}
-                onRefreshSlots={refreshSlots}
+                blacklistDomains={localState.blacklist_domains}
+                onRevalidateSlot={(slot) => revalidateSingleSlotFromServer(slot)}
               />
             )}
 
             {tab === 'bookmarks' && (
               <BookmarksView
                 client={client}
+                meta={meta}
                 localState={localState}
+                cachedSlots={cachedSlots}
+                forceRefreshing={forceRefreshing}
+                onRevalidateBookmarks={(slot) => revalidateSingleSlotFromServer(slot)}
+                onForceRefresh={forceRefreshAll}
                 onBookmarksUploaded={async () => {
                   setLocalState(await getLocalState());
-                  await refreshSlots();
+                  await forceRefreshAll();
                 }}
                 onOpenSettings={() => setTab('settings')}
               />

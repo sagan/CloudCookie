@@ -94,14 +94,22 @@ All `POST /` responses include `Cache-Control: no-store`.
   "action": "get",
   "client_id": "<64-char hex Ed25519 public key>",
   "slot": 0,
+  "if_none_match_version": 1,
   "timestamp": 1795692095,
   "nonce": "<32-char hex random nonce>",
   "signature": "<128-char hex Ed25519 signature>"
 }
 ```
-Response (`200 OK`):
+- `if_none_match_version` (optional unsigned integer): If provided and the stored slot's current `version` equals `if_none_match_version`, the server returns a lightweight `200 OK` metadata-only response (`"not_modified": true`, omitting `"encrypted"`).
+- Backwards compatibility: `if_none_match_version` is not included in the Ed25519 signing string (`<expected_version_or_dash>` remains `"-"` for `"get"`). Older clients that omit `if_none_match_version` always receive the full response, and older servers that ignore unknown fields also return the full response. (HTTP `200` is used rather than HTTP `304` so the JSON metadata body is preserved across `fetch()` and HTTP proxies.)
+
+Response (`200 OK`, full data):
 ```json
 { "ok": true, "action": "get", "client_id": "...", "slot": 0, "encrypted": "...", "updated_at": "...", "version": 1 }
+```
+Response (`200 OK`, when `if_none_match_version` matches current version):
+```json
+{ "ok": true, "action": "get", "client_id": "...", "slot": 0, "not_modified": true, "updated_at": "...", "version": 1 }
 ```
 
 #### `update` action
