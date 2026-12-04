@@ -2,6 +2,7 @@ import browser from 'webextension-polyfill';
 import { CloudCookieClient } from './api';
 import { collectLocalBookmarks, hashBookmarks } from './bookmarks';
 import { collectLocalCookies, hashCookieMap } from './cookies';
+import { collectLocalStorageForUpload, hashLocalStorageMap } from './localStorageSync';
 import { collectBrowserMeta } from './meta';
 import {
   clearAllExtensionData,
@@ -38,6 +39,8 @@ const coordinator = createSyncCoordinator({
   clearAllExtensionData,
   collectLocalCookies,
   hashCookieMap,
+  collectLocalStorage: collectLocalStorageForUpload,
+  hashLocalStorage: hashLocalStorageMap,
   collectBrowserMeta,
   collectLocalBookmarks,
   hashBookmarks,

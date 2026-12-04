@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import browser from 'webextension-polyfill';
 import { ApiError, CloudCookieClient } from '../../../lib/api';
 import type { CachedSlotEntry } from '../../../lib/cache';
 import {
@@ -9,7 +10,7 @@ import {
 } from '../../../lib/cookieExport';
 import { collectLocalCookies, importCookies } from '../../../lib/cookies';
 import { selectSlotsForImportTab } from '../../../lib/cookieFreshness';
-import { filterDomainsForMode, getBaseDomain } from '../../../lib/domains';
+import { extractHostnameFromUrl, filterDomainsForMode, getBaseDomain } from '../../../lib/domains';
 import type { ListSlotEntry, Slot0Payload, SlotDataPayload } from '../../../lib/types';
 import { CopyCookieButton } from './CopyCookieButton';
 
@@ -228,6 +229,16 @@ export const ImportView: React.FC<ImportViewProps> = ({
     [filteredDomains],
   );
 
+  const activeSiteLocalStorage = useMemo(() => {
+    if (mode === 'all' || !activeHostname || !slotData?.local_storage) return null;
+    const map = slotData.local_storage;
+    return Object.prototype.hasOwnProperty.call(map, activeHostname) ? map[activeHostname] ?? null : null;
+  }, [mode, activeHostname, slotData]);
+
+  const activeLocalStorageCount = activeSiteLocalStorage
+    ? Object.keys(activeSiteLocalStorage.data).length
+    : 0;
+
   const handleImportDomains = async (domains?: string[]) => {
     if (!slotData?.cookies || isSelfSlot) return;
     setImporting(true);
@@ -248,6 +259,77 @@ export const ImportView: React.FC<ImportViewProps> = ({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setImporting(false);
+    }
+  };
+
+  const importActiveTabLocalStorage = async (data: Record<string, string>): Promise<number> => {
+    const tabs = await browser.tabs.query({ active: true, currentWindow: true });
+    const tab = tabs[0];
+    if (!tab?.id || extractHostnameFromUrl(tab.url) !== activeHostname) {
+      throw new Error('Active tab changed; open the target site tab to import localStorage.');
+    }
+    const res = (await browser.tabs.sendMessage(tab.id, {
+      type: 'IMPORT_LOCAL_STORAGE',
+      data,
+    })) as { ok?: boolean; count?: number; error?: string } | undefined;
+    if (!res?.ok) {
+      throw new Error(
+        res?.error || 'Failed to write localStorage to active tab (try reloading the page first).',
+      );
+    }
+    return res.count ?? Object.keys(data).length;
+  };
+
+  const handleImportFilteredSite = async () => {
+    if (!slotData || isSelfSlot) return;
+    setImporting(true);
+    setActionResult(null);
+    setError(null);
+    try {
+      const parts: string[] = [];
+      if (matchedCookieCount > 0 && slotData.cookies) {
+        const res = await importCookies(slotData.cookies, modeDomainKeys);
+        parts.push(
+          `${res.imported} cookie(s)${res.failed > 0 ? ` (${res.failed} failed)` : ''}`,
+        );
+      }
+
+      let lsError: string | null = null;
+      if (activeSiteLocalStorage) {
+        try {
+          const lsCount = await importActiveTabLocalStorage(activeSiteLocalStorage.data);
+          parts.push(`${lsCount} localStorage item(s)`);
+        } catch (err) {
+          lsError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      if (parts.length > 0) {
+        setActionResult(`Imported ${parts.join(' and ')} for ${targetLabel || activeHostname}.`);
+      }
+      if (lsError) {
+        setError(`localStorage import failed: ${lsError}`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleCopyActiveLocalStorage = async () => {
+    if (!activeSiteLocalStorage) return;
+    setActionResult(null);
+    setError(null);
+    try {
+      const json = JSON.stringify(activeSiteLocalStorage.data, null, 2);
+      await copyTextToClipboard(json);
+      const count = Object.keys(activeSiteLocalStorage.data).length;
+      setActionResult(
+        `Copied ${count} localStorage item${count === 1 ? '' : 's'} for ${activeHostname} to clipboard.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -420,7 +502,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">
                       {targetLabel
-                        ? `${matchedCookieCount} cookie${matchedCookieCount === 1 ? '' : 's'} across ${filteredDomains.length} domain${filteredDomains.length === 1 ? '' : 's'}`
+                        ? `${matchedCookieCount} cookie${matchedCookieCount === 1 ? '' : 's'} across ${filteredDomains.length} domain${filteredDomains.length === 1 ? '' : 's'}${activeSiteLocalStorage ? ` · ${activeLocalStorageCount} localStorage item${activeLocalStorageCount === 1 ? '' : 's'}` : ''}`
                         : 'Open a website tab or switch to All mode'}
                     </div>
                   </div>
@@ -428,8 +510,8 @@ export const ImportView: React.FC<ImportViewProps> = ({
                     {!isSelfSlot && (
                       <button
                         type="button"
-                        disabled={importing || matchedCookieCount === 0}
-                        onClick={() => void handleImportDomains(modeDomainKeys)}
+                        disabled={importing || (matchedCookieCount === 0 && !activeSiteLocalStorage)}
+                        onClick={() => void handleImportFilteredSite()}
                         className="shrink-0 px-3 py-1.5 text-xs font-semibold rounded-md bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
                       >
                         {importing
@@ -441,9 +523,12 @@ export const ImportView: React.FC<ImportViewProps> = ({
                       menuId="summary-filtered"
                       openMenuId={openCopyMenuId}
                       onToggleMenu={setOpenCopyMenuId}
-                      disabled={matchedCookieCount === 0}
+                      disabled={matchedCookieCount === 0 && !activeSiteLocalStorage}
                       variant="primary"
                       onSelectFormat={(format) => void handleCopyDomains(format, modeDomainKeys)}
+                      onCopyLocalStorage={
+                        activeSiteLocalStorage ? () => void handleCopyActiveLocalStorage() : undefined
+                      }
                     />
                   </div>
                 </div>

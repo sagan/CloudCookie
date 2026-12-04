@@ -37,6 +37,8 @@ export interface LocalState {
   last_bookmarks_slot_version: number | null;
   last_bookmarks_count: number | null;
   last_bookmarks_folder_count: number | null;
+  local_storage_domains: string[];
+  local_storage_cache: Record<string, LocalStorageCacheEntry>;
 }
 
 export const DEFAULT_LOCAL_STATE: LocalState = {
@@ -63,6 +65,8 @@ export const DEFAULT_LOCAL_STATE: LocalState = {
   last_bookmarks_slot_version: null,
   last_bookmarks_count: null,
   last_bookmarks_folder_count: null,
+  local_storage_domains: [],
+  local_storage_cache: {},
 };
 
 /** Slot 0 (Meta Slot) schema */
@@ -79,8 +83,10 @@ export interface SlotMetaEntry {
 
 export interface Slot0Payload {
   schema_version: 1;
+  type?: 'meta';
   updated_at: number;
   bookmarks_slot?: number | null;
+  local_storage_domains?: string[];
   slots: Record<string, SlotMetaEntry>;
 }
 
@@ -128,8 +134,20 @@ export interface BrowserMeta {
   extension_version?: string;
 }
 
+export interface LocalStorageSiteData {
+  updated_at: number;
+  data: Record<string, string>;
+}
+
+export interface LocalStorageCacheEntry {
+  updated_at: number;
+  serialized: string;
+  data: Record<string, string>;
+}
+
 export interface SlotDataPayload {
   schema_version: 1;
+  type?: 'cookies';
   slot: number;
   instance_name: string;
   updated_at: number;
@@ -137,6 +155,7 @@ export interface SlotDataPayload {
   domain_count: number;
   meta?: BrowserMeta;
   cookies: Record<string, SerializedCookie[]>;
+  local_storage?: Record<string, LocalStorageSiteData>;
 }
 
 /** Bookmarks Slot payload schema */
@@ -149,7 +168,9 @@ export interface SerializedBookmarkNode {
 
 export interface BookmarkSlotPayload {
   schema_version: 1;
+  type?: 'bookmarks';
   slot: number;
+  instance_name?: string;
   updated_at: number;
   bookmark_count: number;
   folder_count: number;

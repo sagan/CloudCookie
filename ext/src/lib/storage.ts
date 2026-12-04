@@ -80,6 +80,13 @@ export async function getLocalState(): Promise<LocalState> {
       typeof result.last_bookmarks_folder_count === 'number'
         ? result.last_bookmarks_folder_count
         : null,
+    local_storage_domains: Array.isArray(result.local_storage_domains)
+      ? result.local_storage_domains.filter((d): d is string => typeof d === 'string')
+      : DEFAULT_LOCAL_STATE.local_storage_domains,
+    local_storage_cache:
+      result.local_storage_cache && typeof result.local_storage_cache === 'object'
+        ? (result.local_storage_cache as LocalState['local_storage_cache'])
+        : DEFAULT_LOCAL_STATE.local_storage_cache,
   };
 }
 

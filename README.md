@@ -1,8 +1,8 @@
 ## CloudCookie
 
-[CloudCookie][] is an end-to-end encrypted, multi-slot self-hosting browser cookies & bookmarks synchronization system inspired by [CookieCloud][]. It consists of a zero-knowledge Rust server and a cross-browser extension (Chrome MV3 & Firefox) built with WXT, React, and TypeScript.
+[CloudCookie][] is an end-to-end encrypted, multi-slot self-hosting browser cookies, `localStorage`, & bookmarks synchronization system inspired by [CookieCloud][]. It consists of a zero-knowledge Rust server and a cross-browser extension (Chrome MV3 & Firefox) built with WXT, React, and TypeScript.
 
-The browser extension uploads cookies & bookmarks of current browser instance to the server automatically and periodically in the background. Each browser intance uploads data to it's own "slot" so they won't conflict. The uploaded cookies & bookmarks can be imported to any another browser instance via the same extension on-demand at any time. You can choose to import cookies of current browser tab website or all websites.
+The browser extension uploads cookies (and optionally per-site `localStorage`) & bookmarks of the current browser instance to the server automatically and periodically in the background. Each browser instance uploads data to its own "slot" so they won't conflict. The uploaded cookies, `localStorage`, & bookmarks can be imported to any other browser instance via the same extension on-demand at any time. You can choose to import cookies (with `localStorage` for the active tab) of the current browser tab website or all websites.
 
 It also includes a [MCP server](./mcp/README.md) which can be deployed separately to give your AI agent access to your browser data.
 
@@ -58,7 +58,8 @@ An official public-mode instance is available at **<https://cloudcookie.sagan.me
   - **AEAD**: XAES-256-GCM (192-bit random nonce, 128-bit GCM tag) with AAD bound to `client_id`, `slot`, and `version`.
   - **Request Authentication**: Stateless Ed25519 signatures over `(action, client_id, slot, expected_version, timestamp, nonce, payload_sha256_hex)` with configurable timestamp freshness and optional nonce replay caching.
   - **Optimistic Concurrency Control**: Mandatory `expected_version` (CAS) on `update` requests.
-- **Multi-Slot Storage**: Each client can manage multiple independent 0-based slots (e.g., Slot `0` for encrypted slot metadata/index, Slots `1+` for individual browser profiles/instances).
+- **Multi-Slot Storage**: Each client can manage multiple independent 0-based slots (e.g., Slot `0` for encrypted slot metadata/index, Slots `1+` for individual browser profiles/instances and bookmarks).
+- **Per-Site Opt-In `localStorage` Sync**: Configure an exact-domain whitelist in Settings (stored encrypted in Slot `0` and shared across the `client_id`). An injected content script monitors whitelisted sites, canonicalizes snapshots with change-only timestamp updates, bundles them with cookies in Slots `1+`, and supports one-click overwrite import or JSON clipboard copy on `Base Domain` / `Domain` tabs.
 - **Flexible Client Authorization**: Supports **Private** (default, pre-authorized clients only), **Approval** (pending admin approval), and **Public** (auto-approve) modes, plus a built-in Admin Web UI (`/admin.html`) and REST API (`/admin/*`).
 
 ## Project Structure

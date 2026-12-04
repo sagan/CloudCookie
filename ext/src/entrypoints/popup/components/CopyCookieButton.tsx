@@ -6,6 +6,7 @@ interface CopyCookieButtonProps {
   openMenuId: string | null;
   onToggleMenu: (menuId: string | null) => void;
   onSelectFormat: (format: CookieExportFormat) => void | Promise<void>;
+  onCopyLocalStorage?: () => void | Promise<void>;
   disabled?: boolean;
   variant?: 'primary' | 'secondary';
   label?: string;
@@ -24,6 +25,7 @@ export const CopyCookieButton: React.FC<CopyCookieButtonProps> = ({
   openMenuId,
   onToggleMenu,
   onSelectFormat,
+  onCopyLocalStorage,
   disabled = false,
   variant = 'secondary',
   label = 'Copy',
@@ -156,6 +158,22 @@ export const CopyCookieButton: React.FC<CopyCookieButtonProps> = ({
               {fmt.label}
             </button>
           ))}
+          {onCopyLocalStorage && (
+            <>
+              <div className="my-1 border-t border-slate-200 dark:border-slate-700" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onToggleMenu(null);
+                  void onCopyLocalStorage();
+                }}
+                className="w-full text-left px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-blue-50 hover:text-blue-700 dark:hover:bg-slate-700 dark:hover:text-blue-300 transition-colors"
+              >
+                Copy localStorage
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>

@@ -18,16 +18,65 @@ function randomIndex(length: number): number {
 export function emptySlot0(): Slot0Payload {
   return {
     schema_version: 1,
+    type: 'meta',
     updated_at: Date.now(),
     slots: {},
   };
 }
 
-function normalizeSlot0Payload(data: Slot0Payload | undefined): Slot0Payload {
+function normalizeDomainsList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().toLowerCase();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function buildSlot0Payload(
+  meta: Slot0Payload,
+  overrides: {
+    updated_at: number;
+    slots?: Slot0Payload['slots'];
+    bookmarks_slot?: number | null;
+    local_storage_domains?: string[];
+  },
+): Slot0Payload {
+  const bookmarksSlot =
+    'bookmarks_slot' in overrides ? overrides.bookmarks_slot : meta.bookmarks_slot;
+  const localStorageDomains =
+    'local_storage_domains' in overrides
+      ? overrides.local_storage_domains
+      : meta.local_storage_domains;
+
   return {
     schema_version: 1,
+    type: 'meta',
+    updated_at: overrides.updated_at,
+    ...(typeof bookmarksSlot === 'number' ? { bookmarks_slot: bookmarksSlot } : {}),
+    ...(Array.isArray(localStorageDomains) && localStorageDomains.length > 0
+      ? { local_storage_domains: localStorageDomains }
+      : {}),
+    slots: overrides.slots ?? meta.slots,
+  };
+}
+
+function normalizeSlot0Payload(data: Slot0Payload | undefined): Slot0Payload {
+  const localStorageDomains = normalizeDomainsList(data?.local_storage_domains);
+  return {
+    schema_version: 1,
+    type: 'meta',
     updated_at: data?.updated_at ?? Date.now(),
     ...(typeof data?.bookmarks_slot === 'number' ? { bookmarks_slot: data.bookmarks_slot } : {}),
+    ...(localStorageDomains && localStorageDomains.length > 0
+      ? { local_storage_domains: localStorageDomains }
+      : {}),
     slots: data?.slots && typeof data.slots === 'object' ? data.slots : {},
   };
 }
@@ -140,10 +189,8 @@ export async function createNewSlot(
     const newSlotId = allocateNextSlotId(meta, serverSlots);
     const now = Date.now();
 
-    const updatedMeta: Slot0Payload = {
-      schema_version: 1,
+    const updatedMeta = buildSlot0Payload(meta, {
       updated_at: now,
-      ...(typeof meta.bookmarks_slot === 'number' ? { bookmarks_slot: meta.bookmarks_slot } : {}),
       slots: {
         ...meta.slots,
         [String(newSlotId)]: {
@@ -154,7 +201,7 @@ export async function createNewSlot(
           updated_at: now,
         },
       },
-    };
+    });
 
     try {
       const res = await client.updateSlot(0, slot0Version, updatedMeta);
@@ -189,10 +236,8 @@ export async function renameSlot(
     const existing = meta.slots[String(slot)];
     const now = Date.now();
 
-    const updatedMeta: Slot0Payload = {
-      schema_version: 1,
+    const updatedMeta = buildSlot0Payload(meta, {
       updated_at: now,
-      ...(typeof meta.bookmarks_slot === 'number' ? { bookmarks_slot: meta.bookmarks_slot } : {}),
       slots: {
         ...meta.slots,
         [String(slot)]: {
@@ -203,7 +248,7 @@ export async function renameSlot(
           updated_at: now,
         },
       },
-    };
+    });
 
     try {
       await client.updateSlot(0, version, updatedMeta);
@@ -234,6 +279,7 @@ export async function softDeleteSlot(client: CloudCookieClient, slot: number): P
     for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
       const emptyPayload: SlotDataPayload = {
         schema_version: 1,
+        type: 'cookies',
         slot,
         instance_name: '',
         updated_at: Date.now(),
@@ -271,10 +317,8 @@ export async function softDeleteSlot(client: CloudCookieClient, slot: number): P
     const existing = meta.slots[String(slot)];
     const now = Date.now();
 
-    const nextMeta: Slot0Payload = {
-      schema_version: 1,
+    const nextMeta = buildSlot0Payload(meta, {
       updated_at: now,
-      ...(typeof meta.bookmarks_slot === 'number' ? { bookmarks_slot: meta.bookmarks_slot } : {}),
       slots: {
         ...meta.slots,
         [String(slot)]: {
@@ -286,7 +330,7 @@ export async function softDeleteSlot(client: CloudCookieClient, slot: number): P
           deleted: true,
         },
       },
-    };
+    });
 
     try {
       await client.updateSlot(0, version, nextMeta);
@@ -331,14 +375,14 @@ export async function deleteSlotAndMeta(client: CloudCookieClient, slot: number)
     const nextSlots = { ...meta.slots };
     delete nextSlots[String(slot)];
 
-    const updatedMeta: Slot0Payload = {
-      schema_version: 1,
+    const updatedMeta = buildSlot0Payload(meta, {
       updated_at: Date.now(),
-      ...(typeof meta.bookmarks_slot === 'number' && meta.bookmarks_slot !== slot
-        ? { bookmarks_slot: meta.bookmarks_slot }
-        : {}),
+      bookmarks_slot:
+        typeof meta.bookmarks_slot === 'number' && meta.bookmarks_slot !== slot
+          ? meta.bookmarks_slot
+          : undefined,
       slots: nextSlots,
-    };
+    });
 
     try {
       await client.updateSlot(0, version, updatedMeta);
@@ -393,8 +437,7 @@ export async function ensureBookmarksSlot(
 
     const newSlotId = allocateNextSlotId(meta, serverSlots);
     const now = Date.now();
-    const updatedMeta: Slot0Payload = {
-      schema_version: 1,
+    const updatedMeta = buildSlot0Payload(meta, {
       updated_at: now,
       bookmarks_slot: newSlotId,
       slots: {
@@ -407,7 +450,7 @@ export async function ensureBookmarksSlot(
           updated_at: now,
         },
       },
-    };
+    });
 
     try {
       const res = await client.updateSlot(0, slot0Version, updatedMeta);
@@ -449,4 +492,31 @@ export async function fetchBookmarksSlot(
     }
     throw err;
   }
+}
+
+export async function updateLocalStorageDomains(
+  client: CloudCookieClient,
+  domains: string[],
+): Promise<Slot0Payload> {
+  const normalized = normalizeDomainsList(domains) ?? [];
+
+  for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
+    const { meta, version } = await fetchSlot0(client);
+    const updatedMeta = buildSlot0Payload(meta, {
+      updated_at: Date.now(),
+      local_storage_domains: normalized,
+    });
+
+    try {
+      await client.updateSlot(0, version, updatedMeta);
+      return updatedMeta;
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'version_conflict' && attempt < MAX_CAS_RETRIES - 1) {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw new Error('Failed to update localStorage whitelist domains due to concurrent updates');
 }

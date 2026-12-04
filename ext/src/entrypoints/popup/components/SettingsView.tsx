@@ -1,12 +1,15 @@
 import React, { useState } from 'react';
+import { normalizeLocalStorageDomains } from '../../../lib/localStorageSync';
 import { findPresetServer } from '../../../lib/servers';
 import type { LocalState, SyncSettings } from '../../../lib/types';
 
 interface SettingsViewProps {
   syncSettings: SyncSettings;
   localState: LocalState;
+  localStorageDomains: string[];
   clientId: string;
   onSaveLocalSettings: (patch: Partial<LocalState>) => Promise<void>;
+  onSaveLocalStorageDomains: (domains: string[]) => Promise<void>;
   onRenameCurrentSlot: (newName: string) => Promise<void>;
   onSoftDeleteCurrentSlot: () => Promise<void>;
   onDeleteAllData: () => Promise<void>;
@@ -17,8 +20,10 @@ interface SettingsViewProps {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   syncSettings,
   localState,
+  localStorageDomains,
   clientId,
   onSaveLocalSettings,
+  onSaveLocalStorageDomains,
   onRenameCurrentSlot,
   onSoftDeleteCurrentSlot,
   onDeleteAllData,
@@ -31,6 +36,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
   const [interval, setInterval] = useState(localState.upload_interval_minutes);
   const [blacklistText, setBlacklistText] = useState(localState.blacklist_domains.join('\n'));
+  const [localStorageDomainsText, setLocalStorageDomainsText] = useState(
+    localStorageDomains.join('\n'),
+  );
   const [slotName, setSlotName] = useState(localState.using_slot_name || '');
   const [copied, setCopied] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
@@ -65,6 +73,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         upload_interval_minutes: Math.max(1, Number(interval) || 5),
         blacklist_domains: parsedBlacklist,
       });
+
+      const parsedLocalStorageDomains = normalizeLocalStorageDomains(
+        localStorageDomainsText.split('\n'),
+      );
+      const prevLocalStorageDomains = normalizeLocalStorageDomains(localStorageDomains);
+      const localStorageDomainsChanged =
+        parsedLocalStorageDomains.length !== prevLocalStorageDomains.length ||
+        parsedLocalStorageDomains.some((d, i) => d !== prevLocalStorageDomains[i]);
+
+      if (localStorageDomainsChanged) {
+        await onSaveLocalStorageDomains(parsedLocalStorageDomains);
+      }
 
       if (slotName.trim() && slotName.trim() !== localState.using_slot_name) {
         await onRenameCurrentSlot(slotName.trim());
@@ -219,6 +239,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             placeholder="localhost&#10;internal.example.com"
             className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 font-mono"
           />
+        </div>
+        <div>
+          <label className="block text-slate-600 dark:text-slate-300 mb-1">
+            localStorage Whitelist Domains (one per line, exact domain)
+          </label>
+          <textarea
+            rows={2}
+            value={localStorageDomainsText}
+            onChange={(e) => setLocalStorageDomainsText(e.target.value)}
+            placeholder="app.example.com&#10;dashboard.example.com"
+            className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 font-mono"
+          />
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+            Opt-in per exact domain (subdomains are not included). Stored encrypted in Slot 0 and
+            shared across devices for this Client ID.
+          </p>
         </div>
       </div>
 

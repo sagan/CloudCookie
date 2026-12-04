@@ -14,6 +14,7 @@ import type {
   BrowserMeta,
   DeleteAllResult,
   LocalState,
+  LocalStorageSiteData,
   SerializedBookmarkNode,
   SerializedCookie,
   SlotDataPayload,
@@ -44,6 +45,8 @@ export interface SyncDependencies {
     domainCount: number;
   }>;
   hashCookieMap(cookies: Record<string, SerializedCookie[]>): string;
+  collectLocalStorage?: (whitelistDomains: string[]) => Promise<Record<string, LocalStorageSiteData>>;
+  hashLocalStorage?: (data: Record<string, LocalStorageSiteData>) => string;
   collectBrowserMeta?: () => Promise<BrowserMeta | undefined>;
   collectLocalBookmarks?: () => Promise<{
     roots: SerializedBookmarkNode[];
@@ -148,9 +151,20 @@ export function createSyncCoordinator(deps: SyncDependencies): SyncCoordinator {
         const { cookies, cookieCount, domainCount } = await deps.collectLocalCookies(
           local.blacklist_domains,
         );
+        const localStorageData = deps.collectLocalStorage
+          ? await deps.collectLocalStorage(local.local_storage_domains ?? [])
+          : {};
+        const hasLocalStorage = Object.keys(localStorageData).length > 0;
         const meta = deps.collectBrowserMeta ? await deps.collectBrowserMeta() : undefined;
         const cookieHash = deps.hashCookieMap(cookies);
-        const hash = meta ? hashPayloadWithMeta(cookieHash, meta) : cookieHash;
+        const localStorageHash =
+          hasLocalStorage && deps.hashLocalStorage
+            ? deps.hashLocalStorage(localStorageData)
+            : undefined;
+        let hash = meta ? hashPayloadWithMeta(cookieHash, meta) : cookieHash;
+        if (localStorageHash) {
+          hash = bytesToHex(sha256(new TextEncoder().encode(`${hash}\n${localStorageHash}`)));
+        }
 
         if (await isSuperseded(epochAtStart, targetKey)) {
           return { ok: false, error: 'Upload superseded by slot or connection change' };
@@ -192,6 +206,7 @@ export function createSyncCoordinator(deps: SyncDependencies): SyncCoordinator {
 
         const payload: SlotDataPayload = {
           schema_version: 1,
+          type: 'cookies',
           slot,
           instance_name: local.using_slot_name || `Browser #${slot}`,
           updated_at: Date.now(),
@@ -199,6 +214,7 @@ export function createSyncCoordinator(deps: SyncDependencies): SyncCoordinator {
           domain_count: domainCount,
           ...(meta ? { meta } : {}),
           cookies,
+          ...(hasLocalStorage ? { local_storage: localStorageData } : {}),
         };
 
         const highestSeen = await client.getHighestSeenVersion(slot);
@@ -452,7 +468,11 @@ export function createSyncCoordinator(deps: SyncDependencies): SyncCoordinator {
 
         const payload: BookmarkSlotPayload = {
           schema_version: 1,
+          type: 'bookmarks',
           slot,
+          instance_name:
+            local.using_slot_name ||
+            (local.using_slot ? `Browser #${local.using_slot}` : 'Bookmarks'),
           updated_at: Date.now(),
           bookmark_count: bookmarkCount,
           folder_count: folderCount,

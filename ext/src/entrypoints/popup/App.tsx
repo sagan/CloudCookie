@@ -16,6 +16,7 @@ import { isValidRootKey } from '../../lib/crypto';
 import {
   createNewSlot,
   renameSlot,
+  updateLocalStorageDomains,
 } from '../../lib/slots';
 import {
   clearBookmarksUploadState,
@@ -55,7 +56,12 @@ const App: React.FC = () => {
   const [authStatus, setAuthStatus] = useState<AuthStatus>('idle');
   const [authMessage, setAuthMessage] = useState<string | null>(null);
 
-  const [meta, setMeta] = useState<Slot0Payload>({ schema_version: 1, updated_at: 0, slots: {} });
+  const [meta, setMeta] = useState<Slot0Payload>({
+    schema_version: 1,
+    type: 'meta',
+    updated_at: 0,
+    slots: {},
+  });
   const [serverSlots, setServerSlots] = useState<Map<number, ListSlotEntry>>(new Map());
   const [cachedSlots, setCachedSlots] = useState<Record<string, CachedSlotEntry>>({});
   const [revalidating, setRevalidating] = useState(false);
@@ -125,6 +131,13 @@ const App: React.FC = () => {
         setLastRevalidatedAt(res.cache.lastRevalidatedAt);
         setAuthStatus('idle');
         setAuthMessage(null);
+
+        const syncedLocalStorageDomains = res.meta.local_storage_domains ?? [];
+        await saveLocalState({ local_storage_domains: syncedLocalStorageDomains });
+        setLocalState((prev) => ({
+          ...prev,
+          local_storage_domains: syncedLocalStorageDomains,
+        }));
 
         if (usingSlot) {
           const currentMetaEntry = res.meta.slots[String(usingSlot)];
@@ -198,6 +211,10 @@ const App: React.FC = () => {
         setCachedSlots(res.cache.slots);
         setLastRevalidatedAt(res.cache.lastRevalidatedAt);
         setAuthStatus('idle');
+
+        const syncedLocalStorageDomains = res.meta.local_storage_domains ?? [];
+        await saveLocalState({ local_storage_domains: syncedLocalStorageDomains });
+        setLocalState(await getLocalState());
 
         const currentMetaEntry = effectiveUsingSlot
           ? res.meta.slots[String(effectiveUsingSlot)]
@@ -406,6 +423,15 @@ const App: React.FC = () => {
     await browser.runtime.sendMessage({ type: 'RESCHEDULE_ALARM' });
   };
 
+  const handleSaveLocalStorageDomains = async (domains: string[]) => {
+    if (!client) return;
+    const updatedMeta = await updateLocalStorageDomains(client, domains);
+    setMeta(updatedMeta);
+    await updateScopedCacheMeta(client.serverUrl, client.clientId, { meta: updatedMeta });
+    await saveLocalState({ local_storage_domains: updatedMeta.local_storage_domains ?? [] });
+    setLocalState(await getLocalState());
+  };
+
   const handleRenameCurrentSlot = async (newName: string) => {
     if (!client || !localState.using_slot) return;
     const updatedMeta = await renameSlot(client, localState.using_slot, newName);
@@ -485,7 +511,7 @@ const App: React.FC = () => {
     }
     setSyncSettings({ server_url: '', root_key: '' });
     setLocalState(DEFAULT_LOCAL_STATE);
-    setMeta({ schema_version: 1, updated_at: 0, slots: {} });
+    setMeta({ schema_version: 1, type: 'meta', updated_at: 0, slots: {} });
     setServerSlots(new Map());
     setCachedSlots({});
     setLastRevalidatedAt(null);
@@ -684,8 +710,10 @@ const App: React.FC = () => {
               <SettingsView
                 syncSettings={syncSettings}
                 localState={localState}
+                localStorageDomains={meta.local_storage_domains ?? localState.local_storage_domains}
                 clientId={client.clientId}
                 onSaveLocalSettings={handleSaveLocalSettings}
+                onSaveLocalStorageDomains={handleSaveLocalStorageDomains}
                 onRenameCurrentSlot={handleRenameCurrentSlot}
                 onSoftDeleteCurrentSlot={() => handleSoftDeleteSlot(localState.using_slot!)}
                 onDeleteAllData={handleDeleteAllData}
