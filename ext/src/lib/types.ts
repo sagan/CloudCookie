@@ -16,6 +16,7 @@ export interface SlotUploadState {
 export interface LocalState {
   using_slot: number | null;
   using_slot_name: string | null;
+  using_slot_scope: string | null;
   upload_interval_minutes: number;
   auto_upload_enabled: boolean;
   blacklist_domains: string[];
@@ -44,6 +45,7 @@ export interface LocalState {
 export const DEFAULT_LOCAL_STATE: LocalState = {
   using_slot: null,
   using_slot_name: null,
+  using_slot_scope: null,
   upload_interval_minutes: 5,
   auto_upload_enabled: true,
   blacklist_domains: [],

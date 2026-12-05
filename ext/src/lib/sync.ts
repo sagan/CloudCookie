@@ -6,6 +6,7 @@ import { collectLocalStorageForUpload, hashLocalStorageMap } from './localStorag
 import { collectBrowserMeta } from './meta';
 import {
   clearAllExtensionData,
+  clearBookmarksUploadState,
   clearSlotBinding,
   getLocalState,
   getSyncSettings,
@@ -36,6 +37,7 @@ const coordinator = createSyncCoordinator({
   getLocalState,
   saveLocalState,
   clearSlotBinding,
+  clearBookmarksUploadState,
   clearAllExtensionData,
   collectLocalCookies,
   hashCookieMap,

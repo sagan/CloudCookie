@@ -2,7 +2,7 @@ import { ApiError, CloudCookieClient } from './api';
 import type { BookmarkSlotPayload, ListSlotEntry, Slot0Payload, SlotDataPayload } from './types';
 
 const MAX_CAS_RETRIES = 4;
-const MAX_SLOT_ID = 1023;
+export const MAX_SLOT_ID = 1023;
 
 function randomIndex(length: number): number {
   const buf = new Uint32Array(1);
@@ -151,18 +151,29 @@ export async function fetchSlotsWithServerInfo(
   };
 }
 
-export function allocateNextSlotId(
+export function getUsedSlotIds(
   meta: Slot0Payload,
   serverSlots: Map<number, ListSlotEntry>,
-): number {
+): Set<number> {
   const used = new Set<number>();
   for (const key of Object.keys(meta.slots)) {
     const n = Number(key);
     if (Number.isInteger(n) && n >= 1) used.add(n);
   }
+  if (typeof meta.bookmarks_slot === 'number' && Number.isInteger(meta.bookmarks_slot) && meta.bookmarks_slot >= 1) {
+    used.add(meta.bookmarks_slot);
+  }
   for (const slot of serverSlots.keys()) {
     if (Number.isInteger(slot) && slot >= 1) used.add(slot);
   }
+  return used;
+}
+
+export function allocateNextSlotId(
+  meta: Slot0Payload,
+  serverSlots: Map<number, ListSlotEntry>,
+): number {
+  const used = getUsedSlotIds(meta, serverSlots);
   const available: number[] = [];
   for (let candidate = 1; candidate <= MAX_SLOT_ID; candidate++) {
     if (!used.has(candidate)) {
@@ -178,15 +189,35 @@ export function allocateNextSlotId(
 export async function createNewSlot(
   client: CloudCookieClient,
   instanceName: string,
+  customSlotId?: number,
 ): Promise<{ slot: number; meta: Slot0Payload; slot0Version: number }> {
   const cleanName = instanceName.trim();
   if (!cleanName) {
     throw new Error('Browser instance name is required');
   }
+  if (customSlotId !== undefined) {
+    if (!Number.isInteger(customSlotId) || customSlotId < 1 || customSlotId > MAX_SLOT_ID) {
+      throw new Error(`Slot ID must be an integer between 1 and ${MAX_SLOT_ID}`);
+    }
+  }
 
   for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
     const { meta, slot0Version, serverSlots } = await fetchSlotsWithServerInfo(client);
-    const newSlotId = allocateNextSlotId(meta, serverSlots);
+    let newSlotId: number;
+    if (customSlotId !== undefined) {
+      const used = getUsedSlotIds(meta, serverSlots);
+      if (used.has(customSlotId)) {
+        if (meta.slots[String(customSlotId)]?.deleted) {
+          throw new Error(
+            `Slot #${customSlotId} is already in use (soft-deleted; purge it first to reuse)`,
+          );
+        }
+        throw new Error(`Slot #${customSlotId} is already in use`);
+      }
+      newSlotId = customSlotId;
+    } else {
+      newSlotId = allocateNextSlotId(meta, serverSlots);
+    }
     const now = Date.now();
 
     const updatedMeta = buildSlot0Payload(meta, {

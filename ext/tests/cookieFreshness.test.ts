@@ -213,4 +213,88 @@ describe('cookieFreshness & selectSlotsForImportTab', () => {
     );
     assert.equal(selfUnuploadedRes.latestSlotId, null);
   });
+
+  it('includes slots that have matching localStorage even when they have zero cookies for the site', () => {
+    const slot2WithLsOnly = makeCachedSlot(2, 2000, {});
+    slot2WithLsOnly.data.local_storage = {
+      'app.example.com': {
+        updated_at: 2000,
+        data: { token: 'abc' },
+      },
+    };
+    const slot3WithCookies = makeCachedSlot(3, 1500, {
+      'app.example.com': [makeCookie('sid', 'app.example.com', 5000)],
+    });
+
+    // Only localStorage slot -> displayed and selected as latest
+    const lsOnlyRes = selectSlotsForImportTab({
+      visibleSlots,
+      cachedSlots: { '2': slot2WithLsOnly },
+      serverSlots,
+      currentSlot: 1,
+      mode: 'domain',
+      activeHostname: 'app.example.com',
+    });
+    assert.deepEqual(
+      lsOnlyRes.displayedSlots.map((s) => s.slot),
+      [2],
+    );
+    assert.equal(lsOnlyRes.latestSlotId, 2);
+
+    // Base domain mode also matches subdomain localStorage
+    const baseLsOnlyRes = selectSlotsForImportTab({
+      visibleSlots,
+      cachedSlots: { '2': slot2WithLsOnly },
+      serverSlots,
+      currentSlot: 1,
+      mode: 'base_domain',
+      activeHostname: 'example.com',
+    });
+    assert.deepEqual(
+      baseLsOnlyRes.displayedSlots.map((s) => s.slot),
+      [2],
+    );
+
+    // Cookie slot still outranks localStorage-only slot for latestSlotId
+    const mixedRes = selectSlotsForImportTab({
+      visibleSlots,
+      cachedSlots: { '2': slot2WithLsOnly, '3': slot3WithCookies },
+      serverSlots,
+      currentSlot: 1,
+      mode: 'domain',
+      activeHostname: 'app.example.com',
+    });
+    assert.deepEqual(
+      mixedRes.displayedSlots.map((s) => s.slot),
+      [2, 3],
+    );
+    assert.equal(mixedRes.latestSlotId, 3);
+
+    // Self slot with localStorage-only is also included
+    const selfPayload: SlotDataPayload = {
+      schema_version: 1,
+      slot: 1,
+      instance_name: 'Self',
+      updated_at: 3000,
+      cookie_count: 0,
+      domain_count: 0,
+      cookies: {},
+      local_storage: {
+        'app.example.com': { updated_at: 3000, data: { k: 'v' } },
+      },
+    };
+    const selfLsRes = selectSlotsForImportTab({
+      visibleSlots,
+      cachedSlots: {},
+      serverSlots,
+      currentSlot: 1,
+      mode: 'domain',
+      activeHostname: 'app.example.com',
+      selfPayload,
+    });
+    assert.deepEqual(
+      selfLsRes.displayedSlots.map((s) => s.slot),
+      [1],
+    );
+  });
 });

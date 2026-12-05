@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { findPresetServer } from '../../../lib/servers';
+import { getUsedSlotIds, MAX_SLOT_ID } from '../../../lib/slots';
 import type { ListSlotEntry, Slot0Payload } from '../../../lib/types';
 
 interface SlotSelectViewProps {
@@ -9,7 +10,7 @@ interface SlotSelectViewProps {
   serverSlots: Map<number, ListSlotEntry>;
   currentSlot: number | null;
   onSelectSlot: (slot: number, name: string) => Promise<void>;
-  onCreateSlot: (name: string) => Promise<void>;
+  onCreateSlot: (name: string, slotId?: number) => Promise<void>;
   onSoftDeleteSlot: (slot: number) => Promise<void>;
   onPurgeTombstoneSlot: (slot: number) => Promise<void>;
   onRefresh: () => Promise<void>;
@@ -33,6 +34,7 @@ export const SlotSelectView: React.FC<SlotSelectViewProps> = ({
 }) => {
   const activePreset = findPresetServer(serverUrl);
   const [newName, setNewName] = useState('');
+  const [newSlotId, setNewSlotId] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmDeleteSlot, setConfirmDeleteSlot] = useState<number | null>(null);
   const [confirmPurgeSlot, setConfirmPurgeSlot] = useState<number | null>(null);
@@ -52,10 +54,33 @@ export const SlotSelectView: React.FC<SlotSelectViewProps> = ({
       setError('Please enter a name to identify this browser instance');
       return;
     }
+    const trimmedSlotId = newSlotId.trim();
+    let customSlotId: number | undefined;
+    if (trimmedSlotId) {
+      if (!/^\d+$/.test(trimmedSlotId)) {
+        setError(`Slot ID must be an integer between 1 and ${MAX_SLOT_ID}`);
+        return;
+      }
+      const parsed = Number(trimmedSlotId);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_SLOT_ID) {
+        setError(`Slot ID must be an integer between 1 and ${MAX_SLOT_ID}`);
+        return;
+      }
+      const used = getUsedSlotIds(meta, serverSlots);
+      if (used.has(parsed)) {
+        if (meta.slots[String(parsed)]?.deleted) {
+          setError(`Slot #${parsed} is already in use (soft-deleted; purge it first to reuse)`);
+        } else {
+          setError(`Slot #${parsed} is already in use`);
+        }
+        return;
+      }
+      customSlotId = parsed;
+    }
     setBusy(true);
     setError(null);
     try {
-      await onCreateSlot(newName.trim());
+      await onCreateSlot(newName.trim(), customSlotId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -253,14 +278,29 @@ export const SlotSelectView: React.FC<SlotSelectViewProps> = ({
         <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
           Create New Slot for This Browser
         </label>
-        <input
-          type="text"
-          value={newName}
-          onChange={(e) => setNewName(e.target.value)}
-          placeholder="e.g. Work MacBook Chrome"
-          maxLength={64}
-          className="w-full px-3 py-1.5 text-sm rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
-        />
+        <div className="flex gap-2">
+          <input
+            type="text"
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            placeholder="e.g. Work MacBook Chrome"
+            maxLength={64}
+            className="flex-1 min-w-0 px-3 py-1.5 text-sm rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+          <input
+            type="text"
+            inputMode="numeric"
+            value={newSlotId}
+            onChange={(e) => setNewSlotId(e.target.value)}
+            placeholder="ID (auto)"
+            title={`Optional slot ID (1-${MAX_SLOT_ID}). Leave blank to auto-generate.`}
+            maxLength={4}
+            className="w-24 shrink-0 px-2.5 py-1.5 text-sm font-mono rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+        </div>
+        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+          Leave ID blank to auto-generate, or enter an unused ID (1–{MAX_SLOT_ID}).
+        </p>
         <div className="flex gap-2">
           {onCancel && (
             <button

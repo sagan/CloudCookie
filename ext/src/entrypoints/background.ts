@@ -1,12 +1,20 @@
 import browser from 'webextension-polyfill';
 import { CloudCookieClient } from '../lib/api';
+import { makeCacheScopeKey } from '../lib/cache';
 import { isValidRootKey } from '../lib/crypto';
 import {
   hasSyncedSlot0VersionMismatch,
   SYNC_SLOT0_VERSIONS_KEY,
   syncSlot0FromServer,
+  type SyncSlot0Result,
 } from '../lib/slot0Sync';
-import { getLocalState, getSyncSettings, saveLocalState } from '../lib/storage';
+import {
+  clearBookmarksUploadState,
+  clearSlotBinding,
+  getLocalState,
+  getSyncSettings,
+  saveLocalState,
+} from '../lib/storage';
 import {
   invalidateUploads,
   performBookmarksUpload,
@@ -49,35 +57,105 @@ async function ensureAlarm(): Promise<void> {
   }
 }
 
+function tryGetScope(serverUrl: unknown, rootKey: unknown): string | null {
+  if (typeof serverUrl !== 'string' || !serverUrl || typeof rootKey !== 'string' || !isValidRootKey(rootKey)) {
+    return null;
+  }
+  try {
+    const client = new CloudCookieClient(serverUrl, rootKey);
+    return makeCacheScopeKey(client.serverUrl, client.clientId);
+  } catch {
+    return null;
+  }
+}
+
+async function clearStaleSlotBinding(): Promise<void> {
+  invalidateUploads();
+  await clearSlotBinding();
+  await clearBookmarksUploadState();
+}
+
+async function reconcileConnectionAndSlot0(): Promise<SyncSlot0Result | null> {
+  const slot0Res = await syncSlot0FromServer().catch(() => null);
+  const [sync, local] = await Promise.all([getSyncSettings(), getLocalState()]);
+  if (!local.using_slot) {
+    return slot0Res;
+  }
+
+  const currentScope = tryGetScope(sync.server_url, sync.root_key);
+  if (!currentScope) {
+    if (local.using_slot_scope !== null) {
+      await clearStaleSlotBinding();
+    }
+    return slot0Res;
+  }
+
+  if (local.using_slot_scope && local.using_slot_scope !== currentScope) {
+    await clearStaleSlotBinding();
+    return slot0Res;
+  }
+
+  if (slot0Res?.meta) {
+    const entry = slot0Res.meta.slots[String(local.using_slot)];
+    if (!entry || entry.deleted) {
+      await clearStaleSlotBinding();
+    } else if (!local.using_slot_scope) {
+      await saveLocalState({ using_slot_scope: currentScope });
+    }
+  }
+
+  return slot0Res;
+}
+
 export default defineBackground(() => {
   browser.runtime.onInstalled.addListener(() => {
     void ensureAlarm();
-    void syncSlot0FromServer().catch(() => {});
+    void reconcileConnectionAndSlot0().catch(() => {});
   });
 
   browser.runtime.onStartup.addListener(() => {
     void ensureAlarm();
-    void syncSlot0FromServer().catch(() => {});
+    void reconcileConnectionAndSlot0().catch(() => {});
   });
 
   void ensureAlarm();
 
   browser.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== 'sync' || !changes[SYNC_SLOT0_VERSIONS_KEY]) return;
-    const newSyncVersions = changes[SYNC_SLOT0_VERSIONS_KEY].newValue;
-    void (async () => {
-      const sync = await getSyncSettings();
-      if (!sync.server_url || !isValidRootKey(sync.root_key)) return;
-      const client = new CloudCookieClient(sync.server_url, sync.root_key);
-      const mismatch = await hasSyncedSlot0VersionMismatch(
-        client.serverUrl,
-        client.clientId,
-        newSyncVersions,
-      );
-      if (mismatch) {
-        await syncSlot0FromServer();
-      }
-    })().catch(() => {});
+    if (areaName !== 'sync') return;
+
+    if (changes.server_url || changes.root_key) {
+      void (async () => {
+        const [sync, local] = await Promise.all([getSyncSettings(), getLocalState()]);
+        const nextScope = tryGetScope(sync.server_url, sync.root_key);
+        const oldUrl = changes.server_url ? changes.server_url.oldValue : sync.server_url;
+        const oldKey = changes.root_key ? changes.root_key.oldValue : sync.root_key;
+        const prevScope = local.using_slot_scope ?? tryGetScope(oldUrl, oldKey);
+
+        if (local.using_slot && (nextScope === null || (prevScope !== null && prevScope !== nextScope))) {
+          await clearStaleSlotBinding();
+        }
+        if (nextScope) {
+          await reconcileConnectionAndSlot0().catch(() => {});
+        }
+      })().catch(() => {});
+    }
+
+    if (changes[SYNC_SLOT0_VERSIONS_KEY]) {
+      const newSyncVersions = changes[SYNC_SLOT0_VERSIONS_KEY].newValue;
+      void (async () => {
+        const sync = await getSyncSettings();
+        if (!sync.server_url || !isValidRootKey(sync.root_key)) return;
+        const client = new CloudCookieClient(sync.server_url, sync.root_key);
+        const mismatch = await hasSyncedSlot0VersionMismatch(
+          client.serverUrl,
+          client.clientId,
+          newSyncVersions,
+        );
+        if (mismatch) {
+          await reconcileConnectionAndSlot0();
+        }
+      })().catch(() => {});
+    }
   });
 
   const onBookmarkChange = () => {
@@ -104,7 +182,7 @@ export default defineBackground(() => {
   browser.alarms.onAlarm.addListener(async (alarm) => {
     if (alarm.name !== ALARM_NAME) return;
 
-    await syncSlot0FromServer().catch(() => {});
+    await reconcileConnectionAndSlot0().catch(() => {});
 
     const local = await getLocalState();
     const intervalMs = Math.max(1, local.upload_interval_minutes) * 60 * 1000;
@@ -131,7 +209,7 @@ export default defineBackground(() => {
     if (!msg || typeof msg.type !== 'string') return;
 
     if (msg.type === 'UPLOAD_NOW') {
-      return syncSlot0FromServer()
+      return reconcileConnectionAndSlot0()
         .catch(() => {})
         .then(() => performUpload({ force: true }));
     }

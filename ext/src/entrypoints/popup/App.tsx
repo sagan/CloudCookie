@@ -3,6 +3,7 @@ import browser from 'webextension-polyfill';
 import { ApiError, CloudCookieClient, normalizeServerUrl } from '../../lib/api';
 import {
   getScopedCache,
+  makeCacheScopeKey,
   removeCachedSlot,
   revalidateAllSlots,
   revalidateSingleSlot,
@@ -143,10 +144,17 @@ const App: React.FC = () => {
 
         if (usingSlot) {
           const currentMetaEntry = res.meta.slots[String(usingSlot)];
-          if (currentMetaEntry?.deleted) {
+          if (!currentMetaEntry || currentMetaEntry.deleted) {
             await clearSlotBinding();
             setLocalState(await getLocalState());
             setScreen('slot_select');
+          } else {
+            const latestLocal = await getLocalState();
+            const currentScope = makeCacheScopeKey(targetClient.serverUrl, targetClient.clientId);
+            if (latestLocal.using_slot === usingSlot && !latestLocal.using_slot_scope) {
+              await saveLocalState({ using_slot_scope: currentScope });
+              setLocalState(await getLocalState());
+            }
           }
         }
       } catch (err) {
@@ -284,6 +292,16 @@ const App: React.FC = () => {
         return;
       }
 
+      const currentScope = makeCacheScopeKey(c.serverUrl, c.clientId);
+      let effectiveUsingSlot = local.using_slot;
+      if (effectiveUsingSlot && local.using_slot_scope && local.using_slot_scope !== currentScope) {
+        await browser.runtime.sendMessage({ type: 'INVALIDATE_UPLOADS' }).catch(() => {});
+        await clearSlotBinding();
+        await clearBookmarksUploadState();
+        setLocalState(await getLocalState());
+        effectiveUsingSlot = null;
+      }
+
       const cached = await getScopedCache(c.serverUrl, c.clientId);
       if (cached.meta) {
         setMeta(cached.meta);
@@ -292,14 +310,14 @@ const App: React.FC = () => {
         setLastRevalidatedAt(cached.lastRevalidatedAt);
       }
 
-      const currentMetaEntry = local.using_slot
-        ? cached.meta?.slots[String(local.using_slot)]
+      const currentMetaEntry = effectiveUsingSlot
+        ? cached.meta?.slots[String(effectiveUsingSlot)]
         : undefined;
 
-      if (local.using_slot && (!currentMetaEntry || !currentMetaEntry.deleted)) {
+      if (effectiveUsingSlot && (!cached.meta || (currentMetaEntry && !currentMetaEntry.deleted))) {
         setScreen('main');
       } else {
-        if (local.using_slot && currentMetaEntry?.deleted) {
+        if (effectiveUsingSlot && cached.meta && (!currentMetaEntry || currentMetaEntry.deleted)) {
           await clearSlotBinding();
           setLocalState(await getLocalState());
         }
@@ -307,7 +325,7 @@ const App: React.FC = () => {
       }
 
       // Stale-while-revalidate in the background without blocking initial UI
-      void revalidateFromServer(c, local.using_slot, { force: false });
+      void revalidateFromServer(c, effectiveUsingSlot, { force: false });
     };
     void init();
   }, [revalidateFromServer]);
@@ -375,6 +393,7 @@ const App: React.FC = () => {
     await saveLocalState({
       using_slot: slot,
       using_slot_name: name,
+      using_slot_scope: client ? makeCacheScopeKey(client.serverUrl, client.clientId) : null,
       last_slot_version: Math.max(srv?.version ?? 0, highestSeen),
       last_upload_hash: null,
       last_upload_at: null,
@@ -393,10 +412,10 @@ const App: React.FC = () => {
     void triggerUploadNow();
   };
 
-  const handleCreateSlot = async (name: string) => {
+  const handleCreateSlot = async (name: string, customSlotId?: number) => {
     if (!client) return;
     await browser.runtime.sendMessage({ type: 'INVALIDATE_UPLOADS' }).catch(() => {});
-    const res = await createNewSlot(client, name);
+    const res = await createNewSlot(client, name, customSlotId);
     setMeta(res.meta);
     const nextCache = await updateScopedCacheMeta(client.serverUrl, client.clientId, {
       meta: res.meta,
@@ -406,6 +425,7 @@ const App: React.FC = () => {
     await saveLocalState({
       using_slot: res.slot,
       using_slot_name: name,
+      using_slot_scope: makeCacheScopeKey(client.serverUrl, client.clientId),
       last_slot_version: 0,
       last_upload_hash: null,
       last_upload_at: null,

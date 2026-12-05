@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { ApiError, CloudCookieClient, normalizeServerUrl } from './api';
+import { makeCacheScopeKey } from './cache';
 import { isValidRootKey } from './crypto';
 import {
   deleteAllServerData,
@@ -38,6 +39,7 @@ export interface SyncDependencies {
   getLocalState(): Promise<LocalState>;
   saveLocalState(patch: Partial<LocalState>): Promise<void>;
   clearSlotBinding(): Promise<void>;
+  clearBookmarksUploadState?: () => Promise<void>;
   clearAllExtensionData(): Promise<void>;
   collectLocalCookies(blacklistDomains: string[]): Promise<{
     cookies: Record<string, SerializedCookie[]>;
@@ -93,6 +95,12 @@ export function createSyncCoordinator(deps: SyncDependencies): SyncCoordinator {
     }
     try {
       const client = deps.createClient(sync.server_url, sync.root_key);
+      if (
+        local.using_slot_scope &&
+        local.using_slot_scope !== makeCacheScopeKey(client.serverUrl, client.clientId)
+      ) {
+        return true;
+      }
       return makeUploadTargetKey(client.serverUrl, client.clientId, local.using_slot) !== expectedTargetKey;
     } catch {
       return true;
@@ -112,6 +120,16 @@ export function createSyncCoordinator(deps: SyncDependencies): SyncCoordinator {
     }
 
     const initialClient = deps.createClient(initialSync.server_url, initialSync.root_key);
+    const initialScope = makeCacheScopeKey(initialClient.serverUrl, initialClient.clientId);
+    if (initialLocal.using_slot_scope && initialLocal.using_slot_scope !== initialScope) {
+      await deps.clearSlotBinding();
+      await deps.clearBookmarksUploadState?.();
+      return {
+        ok: false,
+        error: 'Server URL or Root Key changed; please re-select a browser slot',
+      };
+    }
+
     const targetKey = makeUploadTargetKey(
       initialClient.serverUrl,
       initialClient.clientId,

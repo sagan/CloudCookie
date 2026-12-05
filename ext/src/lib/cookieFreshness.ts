@@ -33,6 +33,15 @@ export interface SiteCookieFreshnessScore {
   slotUpdatedAt: number;
 }
 
+export function hasLocalStorageForSite(
+  payload: SlotDataPayload | undefined | null,
+  mode: Exclude<DomainFilterMode, 'all'>,
+  activeHostname: string | null,
+): boolean {
+  if (!payload?.local_storage || !activeHostname) return false;
+  return filterDomainsForMode(Object.keys(payload.local_storage), mode, activeHostname).length > 0;
+}
+
 /**
  * Compute freshness score for a slot's cookies matching the current website
  * in `base_domain` or `domain` mode. Returns `null` if the slot has no
@@ -158,7 +167,9 @@ export function selectSlotsForImportTab(params: {
     if (entry.slot === currentSlot) {
       let selfMatches = false;
       if (selfPayload) {
-        selfMatches = getSiteCookieFreshnessScore(selfPayload, mode, activeHostname) !== null;
+        selfMatches =
+          getSiteCookieFreshnessScore(selfPayload, mode, activeHostname) !== null ||
+          hasLocalStorageForSite(selfPayload, mode, activeHostname);
       } else if (selfDomains && activeHostname) {
         selfMatches = filterDomainsForMode(selfDomains, mode, activeHostname).length > 0;
       }
@@ -173,6 +184,17 @@ export function selectSlotsForImportTab(params: {
     if (score) {
       displayedSlots.push(entry);
       nonSelfScored.push({ entry, score });
+    } else if (hasLocalStorageForSite(payload, mode, activeHostname)) {
+      displayedSlots.push(entry);
+      nonSelfScored.push({
+        entry,
+        score: {
+          hasNonCdn: false,
+          nonCdnMaxExp: -Infinity,
+          cdnMaxExp: -Infinity,
+          slotUpdatedAt: typeof payload?.updated_at === 'number' ? payload.updated_at : 0,
+        },
+      });
     }
   }
 

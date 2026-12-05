@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { ApiError, CloudCookieClient } from '../src/lib/api';
 import {
   allocateNextSlotId,
+  createNewSlot,
   deleteAllServerData,
   fetchSlot0,
   fetchSlotsWithServerInfo,
@@ -239,5 +240,101 @@ describe('slot rollback & allocation', () => {
     }
     // Random allocation should not always return the same deterministic number
     assert.ok(picks.size > 1);
+  });
+});
+
+describe('createNewSlot', () => {
+  it('auto-generates an unused slot ID when customSlotId is omitted', async () => {
+    const { mockClient, updatedSlots } = createMockClient();
+    const res = await createNewSlot(mockClient, 'Laptop');
+    assert.ok(Number.isInteger(res.slot) && res.slot >= 1 && res.slot <= 1023);
+    assert.ok(res.slot !== 1 && res.slot !== 2);
+    assert.equal(res.meta.slots[String(res.slot)]?.name, 'Laptop');
+    assert.equal(updatedSlots.length, 1);
+  });
+
+  it('uses the specified customSlotId when valid and unused', async () => {
+    const { mockClient, updatedSlots } = createMockClient();
+    const res = await createNewSlot(mockClient, 'Desktop', 42);
+    assert.equal(res.slot, 42);
+    assert.equal(res.meta.slots['42']?.slot, 42);
+    assert.equal(res.meta.slots['42']?.name, 'Desktop');
+    assert.equal(updatedSlots.length, 1);
+  });
+
+  it('rejects invalid customSlotId values', async () => {
+    const { mockClient } = createMockClient();
+    for (const invalid of [0, -1, 1024, 1.5, Number.NaN]) {
+      await assert.rejects(
+        () => createNewSlot(mockClient, 'Desktop', invalid),
+        /Slot ID must be an integer between 1 and 1023/,
+      );
+    }
+  });
+
+  it('rejects customSlotId conflicting with active, deleted, bookmarks, or server slots', async () => {
+    const { mockClient } = createMockClient({
+      slot0Data: {
+        schema_version: 1,
+        updated_at: 1000,
+        bookmarks_slot: 50,
+        slots: {
+          '1': { slot: 1, name: 'Work', created_at: 1000, updated_at: 1000 },
+          '2': { slot: 2, name: 'Deleted', created_at: 1000, updated_at: 1000, deleted: true },
+        },
+      },
+      listEntries: [
+        { slot: 0, version: 1, updated_at: '2026-01-01T00:00:00Z', size_bytes: 100 },
+        { slot: 3, version: 1, updated_at: '2026-01-01T00:00:00Z', size_bytes: 200 },
+      ],
+    });
+
+    await assert.rejects(() => createNewSlot(mockClient, 'New', 1), /already in use/);
+    await assert.rejects(() => createNewSlot(mockClient, 'New', 2), /soft-deleted/);
+    await assert.rejects(() => createNewSlot(mockClient, 'New', 3), /already in use/);
+    await assert.rejects(() => createNewSlot(mockClient, 'New', 50), /already in use/);
+  });
+
+  it('rejects customSlotId if claimed concurrently during CAS retry', async () => {
+    let slot0Version = 1;
+    let slot0Data: Slot0Payload = {
+      schema_version: 1,
+      updated_at: 1000,
+      slots: {
+        '1': { slot: 1, name: 'Work', created_at: 1000, updated_at: 1000 },
+      },
+    };
+    let firstConflict = true;
+
+    const client = {
+      async getSlot<T>() {
+        return {
+          slot: 0,
+          version: slot0Version,
+          updated_at: '2026-01-01T00:00:00Z',
+          data: slot0Data as unknown as T,
+        };
+      },
+      async listSlots(): Promise<ListSlotEntry[]> {
+        return [{ slot: 0, version: slot0Version, updated_at: '2026-01-01T00:00:00Z', size_bytes: 100 }];
+      },
+      async updateSlot() {
+        if (firstConflict) {
+          firstConflict = false;
+          slot0Version = 2;
+          slot0Data = {
+            ...slot0Data,
+            slots: {
+              ...slot0Data.slots,
+              '7': { slot: 7, name: 'Other Browser', created_at: 2000, updated_at: 2000 },
+            },
+          };
+          throw new ApiError(409, 'version_conflict', 'Conflict', { currentVersion: 2 });
+        }
+        throw new Error('Should not attempt second update');
+      },
+    } as unknown as CloudCookieClient;
+
+    await assert.rejects(() => createNewSlot(client, 'My Browser', 7), /Slot #7 is already in use/);
   });
 });

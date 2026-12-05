@@ -7,6 +7,7 @@ interface CopyCookieButtonProps {
   onToggleMenu: (menuId: string | null) => void;
   onSelectFormat: (format: CookieExportFormat) => void | Promise<void>;
   onCopyLocalStorage?: () => void | Promise<void>;
+  hasCookies?: boolean;
   disabled?: boolean;
   variant?: 'primary' | 'secondary';
   label?: string;
@@ -26,6 +27,7 @@ export const CopyCookieButton: React.FC<CopyCookieButtonProps> = ({
   onToggleMenu,
   onSelectFormat,
   onCopyLocalStorage,
+  hasCookies = true,
   disabled = false,
   variant = 'secondary',
   label = 'Copy',
@@ -109,7 +111,7 @@ export const CopyCookieButton: React.FC<CopyCookieButtonProps> = ({
       <button
         ref={buttonRef}
         type="button"
-        disabled={disabled}
+        disabled={disabled || (!hasCookies && !onCopyLocalStorage)}
         aria-haspopup="menu"
         aria-expanded={isOpen}
         onClick={() => onToggleMenu(isOpen ? null : menuId)}
@@ -144,23 +146,26 @@ export const CopyCookieButton: React.FC<CopyCookieButtonProps> = ({
           }}
           className="z-50 min-w-[136px] py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-lg"
         >
-          {COOKIE_EXPORT_FORMATS.map((fmt) => (
-            <button
-              key={fmt.id}
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                onToggleMenu(null);
-                void onSelectFormat(fmt.id);
-              }}
-              className="w-full text-left px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-blue-50 hover:text-blue-700 dark:hover:bg-slate-700 dark:hover:text-blue-300 transition-colors"
-            >
-              {fmt.label}
-            </button>
-          ))}
+          {hasCookies &&
+            COOKIE_EXPORT_FORMATS.map((fmt) => (
+              <button
+                key={fmt.id}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onToggleMenu(null);
+                  void onSelectFormat(fmt.id);
+                }}
+                className="w-full text-left px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-blue-50 hover:text-blue-700 dark:hover:bg-slate-700 dark:hover:text-blue-300 transition-colors"
+              >
+                {fmt.label}
+              </button>
+            ))}
           {onCopyLocalStorage && (
             <>
-              <div className="my-1 border-t border-slate-200 dark:border-slate-700" />
+              {hasCookies && (
+                <div className="my-1 border-t border-slate-200 dark:border-slate-700" />
+              )}
               <button
                 type="button"
                 role="menuitem"

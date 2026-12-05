@@ -28,6 +28,7 @@ export async function getLocalState(): Promise<LocalState> {
     ...result,
     using_slot: typeof result.using_slot === 'number' ? result.using_slot : null,
     using_slot_name: typeof result.using_slot_name === 'string' ? result.using_slot_name : null,
+    using_slot_scope: typeof result.using_slot_scope === 'string' ? result.using_slot_scope : null,
     upload_interval_minutes:
       typeof result.upload_interval_minutes === 'number' && result.upload_interval_minutes >= 1
         ? result.upload_interval_minutes
@@ -147,6 +148,7 @@ export async function clearSlotBinding(): Promise<void> {
   await browser.storage.local.set({
     using_slot: null,
     using_slot_name: null,
+    using_slot_scope: null,
     last_upload_hash: null,
     last_upload_at: null,
     last_upload_status: null,

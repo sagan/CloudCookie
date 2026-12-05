@@ -136,7 +136,14 @@ export const ImportView: React.FC<ImportViewProps> = ({
           const payload = await buildSelfSlotPayload();
           if (seq !== loadSeqRef.current) return;
           setSelfSlotData(payload);
-          setLocalCookieDomains(Object.keys(payload.cookies));
+          setLocalCookieDomains(
+            Array.from(
+              new Set([
+                ...Object.keys(payload.cookies),
+                ...Object.keys(payload.local_storage ?? {}),
+              ]),
+            ),
+          );
         } catch (err) {
           if (seq !== loadSeqRef.current) return;
           setSelfSlotData(null);
@@ -176,7 +183,14 @@ export const ImportView: React.FC<ImportViewProps> = ({
       .then((payload) => {
         if (!cancelled) {
           setSelfSlotData(payload);
-          setLocalCookieDomains(Object.keys(payload.cookies));
+          setLocalCookieDomains(
+            Array.from(
+              new Set([
+                ...Object.keys(payload.cookies),
+                ...Object.keys(payload.local_storage ?? {}),
+              ]),
+            ),
+          );
         }
       })
       .catch(() => {
@@ -240,20 +254,34 @@ export const ImportView: React.FC<ImportViewProps> = ({
   }, [displayedSlots, latestSlotId, mode, selectedSlot, loadSlot]);
 
   const modeDomainKeys = useMemo(() => {
-    if (!slotData?.cookies) return [];
-    return filterDomainsForMode(Object.keys(slotData.cookies), mode, activeHostname);
+    if (!slotData) return [];
+    const cookieKeys = slotData.cookies ? Object.keys(slotData.cookies) : [];
+    const lsKeys = slotData.local_storage ? Object.keys(slotData.local_storage) : [];
+    const allKeys = Array.from(new Set([...cookieKeys, ...lsKeys]));
+    return filterDomainsForMode(allKeys, mode, activeHostname);
   }, [slotData, mode, activeHostname]);
 
   const filteredDomains = useMemo(() => {
-    if (!slotData?.cookies) return [];
+    if (!slotData) return [];
     const q = mode === 'all' ? search.trim().toLowerCase() : '';
+    const lsMap = slotData.local_storage;
     return modeDomainKeys
       .filter((domain) => !q || domain.toLowerCase().includes(q))
-      .map((domain) => [domain, slotData.cookies[domain] || []] as const);
+      .map((domain) => {
+        const cookies = slotData.cookies?.[domain] || [];
+        const localStorageEntry =
+          lsMap && Object.prototype.hasOwnProperty.call(lsMap, domain) ? lsMap[domain] ?? null : null;
+        return [domain, cookies, localStorageEntry] as const;
+      });
   }, [slotData, modeDomainKeys, mode, search]);
 
   const matchedCookieCount = useMemo(
     () => filteredDomains.reduce((sum, [, cookies]) => sum + cookies.length, 0),
+    [filteredDomains],
+  );
+
+  const matchedCookieDomainCount = useMemo(
+    () => filteredDomains.filter(([, cookies]) => cookies.length > 0).length,
     [filteredDomains],
   );
 
@@ -345,19 +373,43 @@ export const ImportView: React.FC<ImportViewProps> = ({
     }
   };
 
-  const handleCopyActiveLocalStorage = async () => {
-    if (!activeSiteLocalStorage) return;
+  const handleCopyLocalStorage = async (domain: string, data: Record<string, string>) => {
     setActionResult(null);
     setError(null);
     try {
-      const json = JSON.stringify(activeSiteLocalStorage.data, null, 2);
+      const json = JSON.stringify(data, null, 2);
       await copyTextToClipboard(json);
-      const count = Object.keys(activeSiteLocalStorage.data).length;
+      const count = Object.keys(data).length;
       setActionResult(
-        `Copied ${count} localStorage item${count === 1 ? '' : 's'} for ${activeHostname} to clipboard.`,
+        `Copied ${count} localStorage item${count === 1 ? '' : 's'} for ${domain} to clipboard.`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleImportDomainRow = async (
+    domain: string,
+    hasCookies: boolean,
+    localStorageData?: Record<string, string> | null,
+  ) => {
+    if (isSelfSlot) return;
+    if (hasCookies) {
+      await handleImportDomains([domain]);
+      return;
+    }
+    if (localStorageData && domain === activeHostname) {
+      setImporting(true);
+      setActionResult(null);
+      setError(null);
+      try {
+        const lsCount = await importActiveTabLocalStorage(localStorageData);
+        setActionResult(`Imported ${lsCount} localStorage item(s) for ${domain}.`);
+      } catch (err) {
+        setError(`localStorage import failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setImporting(false);
+      }
     }
   };
 
@@ -439,8 +491,8 @@ export const ImportView: React.FC<ImportViewProps> = ({
       ) : displayedSlots.length === 0 ? (
         <div className="p-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-center text-xs text-slate-500 dark:text-slate-400">
           {!activeHostname
-            ? 'Open an http(s) page to see slots with cookies for this site, or switch to All.'
-            : `No other slots have cookies for ${targetLabel} yet.`}
+            ? 'Open an http(s) page to see slots with cookies or localStorage for this site, or switch to All.'
+            : `No other slots have cookies or localStorage for ${targetLabel} yet.`}
         </div>
       ) : (
         <div className="flex flex-wrap gap-1.5">
@@ -530,7 +582,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">
                       {targetLabel
-                        ? `${matchedCookieCount} cookie${matchedCookieCount === 1 ? '' : 's'} across ${filteredDomains.length} domain${filteredDomains.length === 1 ? '' : 's'}${activeSiteLocalStorage ? ` · ${activeLocalStorageCount} localStorage item${activeLocalStorageCount === 1 ? '' : 's'}` : ''}`
+                        ? `${matchedCookieCount} cookie${matchedCookieCount === 1 ? '' : 's'} across ${matchedCookieDomainCount} domain${matchedCookieDomainCount === 1 ? '' : 's'}${activeSiteLocalStorage ? ` · ${activeLocalStorageCount} localStorage item${activeLocalStorageCount === 1 ? '' : 's'}` : ''}`
                         : 'Open a website tab or switch to All mode'}
                     </div>
                   </div>
@@ -551,11 +603,14 @@ export const ImportView: React.FC<ImportViewProps> = ({
                       menuId="summary-filtered"
                       openMenuId={openCopyMenuId}
                       onToggleMenu={setOpenCopyMenuId}
+                      hasCookies={matchedCookieCount > 0}
                       disabled={matchedCookieCount === 0 && !activeSiteLocalStorage}
                       variant="primary"
                       onSelectFormat={(format) => void handleCopyDomains(format, modeDomainKeys)}
                       onCopyLocalStorage={
-                        activeSiteLocalStorage ? () => void handleCopyActiveLocalStorage() : undefined
+                        activeSiteLocalStorage && activeHostname
+                          ? () => void handleCopyLocalStorage(activeHostname, activeSiteLocalStorage.data)
+                          : undefined
                       }
                     />
                   </div>
@@ -582,22 +637,35 @@ export const ImportView: React.FC<ImportViewProps> = ({
                 </div>
               ) : (
                 <div className="max-h-48 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-700 border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800">
-                  {filteredDomains.map(([domain, cookies]) => {
+                  {filteredDomains.map(([domain, cookies, localStorageEntry]) => {
                     const rawDomains = Array.from(new Set(cookies.map((c) => c.domain))).join(', ');
+                    const lsCount = localStorageEntry
+                      ? Object.keys(localStorageEntry.data).length
+                      : 0;
+                    const canImportRow =
+                      cookies.length > 0 || (Boolean(localStorageEntry) && domain === activeHostname);
                     return (
                       <div key={domain} className="flex items-center justify-between px-3 py-2 gap-2">
                         <div className="min-w-0">
                           <div className="text-xs font-medium truncate">{domain}</div>
                           <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                            {cookies.length} cookie{cookies.length === 1 ? '' : 's'} ({rawDomains})
+                            {cookies.length > 0
+                              ? `${cookies.length} cookie${cookies.length === 1 ? '' : 's'} (${rawDomains})${localStorageEntry ? ` · ${lsCount} localStorage item${lsCount === 1 ? '' : 's'}` : ''}`
+                              : `${lsCount} localStorage item${lsCount === 1 ? '' : 's'}`}
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           {!isSelfSlot && (
                             <button
                               type="button"
-                              disabled={importing}
-                              onClick={() => void handleImportDomains([domain])}
+                              disabled={importing || !canImportRow}
+                              onClick={() =>
+                                void handleImportDomainRow(
+                                  domain,
+                                  cookies.length > 0,
+                                  localStorageEntry?.data,
+                                )
+                              }
                               className="shrink-0 px-2.5 py-1 text-xs font-medium rounded bg-slate-200 hover:bg-blue-600 hover:text-white dark:bg-slate-700 dark:hover:bg-blue-600 transition-colors disabled:opacity-60"
                             >
                               Import
@@ -607,8 +675,14 @@ export const ImportView: React.FC<ImportViewProps> = ({
                             menuId={`domain:${domain}`}
                             openMenuId={openCopyMenuId}
                             onToggleMenu={setOpenCopyMenuId}
-                            disabled={cookies.length === 0}
+                            hasCookies={cookies.length > 0}
+                            disabled={cookies.length === 0 && !localStorageEntry}
                             onSelectFormat={(format) => void handleCopyDomains(format, [domain])}
+                            onCopyLocalStorage={
+                              localStorageEntry
+                                ? () => void handleCopyLocalStorage(domain, localStorageEntry.data)
+                                : undefined
+                            }
                           />
                         </div>
                       </div>
@@ -662,35 +736,56 @@ export const ImportView: React.FC<ImportViewProps> = ({
                 {filteredDomains.length === 0 ? (
                   <div className="p-3 text-center text-xs text-slate-500">No matching domains</div>
                 ) : (
-                  filteredDomains.map(([domain, cookies]) => (
-                    <div key={domain} className="flex items-center justify-between px-3 py-2 gap-2">
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium truncate">{domain}</div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {cookies.length} cookie{cookies.length === 1 ? '' : 's'}
+                  filteredDomains.map(([domain, cookies, localStorageEntry]) => {
+                    const lsCount = localStorageEntry
+                      ? Object.keys(localStorageEntry.data).length
+                      : 0;
+                    const canImportRow =
+                      cookies.length > 0 || (Boolean(localStorageEntry) && domain === activeHostname);
+                    return (
+                      <div key={domain} className="flex items-center justify-between px-3 py-2 gap-2">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium truncate">{domain}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {cookies.length > 0
+                              ? `${cookies.length} cookie${cookies.length === 1 ? '' : 's'}${localStorageEntry ? ` · ${lsCount} localStorage item${lsCount === 1 ? '' : 's'}` : ''}`
+                              : `${lsCount} localStorage item${lsCount === 1 ? '' : 's'}`}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {!isSelfSlot && (
+                            <button
+                              type="button"
+                              disabled={importing || !canImportRow}
+                              onClick={() =>
+                                void handleImportDomainRow(
+                                  domain,
+                                  cookies.length > 0,
+                                  localStorageEntry?.data,
+                                )
+                              }
+                              className="shrink-0 px-2.5 py-1 text-xs font-medium rounded bg-slate-200 hover:bg-blue-600 hover:text-white dark:bg-slate-700 dark:hover:bg-blue-600 transition-colors disabled:opacity-60"
+                            >
+                              Import
+                            </button>
+                          )}
+                          <CopyCookieButton
+                            menuId={`all-domain:${domain}`}
+                            openMenuId={openCopyMenuId}
+                            onToggleMenu={setOpenCopyMenuId}
+                            hasCookies={cookies.length > 0}
+                            disabled={cookies.length === 0 && !localStorageEntry}
+                            onSelectFormat={(format) => void handleCopyDomains(format, [domain])}
+                            onCopyLocalStorage={
+                              localStorageEntry
+                                ? () => void handleCopyLocalStorage(domain, localStorageEntry.data)
+                                : undefined
+                            }
+                          />
                         </div>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {!isSelfSlot && (
-                          <button
-                            type="button"
-                            disabled={importing}
-                            onClick={() => void handleImportDomains([domain])}
-                            className="shrink-0 px-2.5 py-1 text-xs font-medium rounded bg-slate-200 hover:bg-blue-600 hover:text-white dark:bg-slate-700 dark:hover:bg-blue-600 transition-colors disabled:opacity-60"
-                          >
-                            Import
-                          </button>
-                        )}
-                        <CopyCookieButton
-                          menuId={`all-domain:${domain}`}
-                          openMenuId={openCopyMenuId}
-                          onToggleMenu={setOpenCopyMenuId}
-                          disabled={cookies.length === 0}
-                          onSelectFormat={(format) => void handleCopyDomains(format, [domain])}
-                        />
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </>

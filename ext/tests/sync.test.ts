@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { CloudCookieClient } from '../src/lib/api';
+import { makeCacheScopeKey } from '../src/lib/cache';
 import { deriveKeys } from '../src/lib/crypto';
 import { createSyncCoordinator, makeUploadTargetKey } from '../src/lib/syncCore';
 import {
@@ -75,6 +76,7 @@ function createTestHarness() {
         ...localState,
         using_slot: null,
         using_slot_name: null,
+        using_slot_scope: null,
         last_upload_hash: null,
         last_upload_at: null,
         last_upload_status: null,
@@ -379,5 +381,44 @@ describe('syncCoordinator race & state isolation', () => {
 
     const stored2 = h.remoteSlots.get(`https://server-a.example.com|${keysA.clientId}`)!.get(1)!;
     assert.equal((stored2.payload as { meta?: { user_agent?: string } }).meta?.user_agent, 'Mozilla/5.0 Chrome/131.0.0.0');
+  });
+
+  it('clears stale slot binding and refuses upload when server_url or client_id changes', async () => {
+    const h = createTestHarness();
+    const keysA = deriveKeys(ROOT_KEY_A);
+    h.setLocalState({
+      using_slot: 1,
+      using_slot_name: 'Slot 1',
+      using_slot_scope: makeCacheScopeKey('https://server-a.example.com', keysA.clientId),
+    });
+
+    // Simulate server_url or root_key changing via browser.storage.sync from another browser
+    h.setSyncSettings({
+      server_url: 'https://server-b.example.com',
+      root_key: ROOT_KEY_A,
+    });
+
+    const res = await h.coordinator.performUpload({ force: true });
+    assert.equal(res.ok, false);
+    assert.equal(h.getLocalState().using_slot, null);
+    assert.equal(h.getLocalState().using_slot_name, null);
+    assert.equal(h.getLocalState().using_slot_scope, null);
+    assert.equal(h.updateCalls.length, 0);
+
+    // Same check when only root_key (client_id) changes
+    h.setSyncSettings({
+      server_url: 'https://server-a.example.com',
+      root_key: ROOT_KEY_B,
+    });
+    h.setLocalState({
+      using_slot: 2,
+      using_slot_name: 'Slot 2',
+      using_slot_scope: makeCacheScopeKey('https://server-a.example.com', keysA.clientId),
+    });
+
+    const res2 = await h.coordinator.performUpload({ force: true });
+    assert.equal(res2.ok, false);
+    assert.equal(h.getLocalState().using_slot, null);
+    assert.equal(h.updateCalls.length, 0);
   });
 });
