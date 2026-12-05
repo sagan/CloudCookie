@@ -5,8 +5,9 @@ use axum::{
 };
 use chrono::Utc;
 use cloudcookie_server::crypto::{
-    constant_time_token_eq, decrypt_payload, derive_client_id, derive_enc_key, encrypt_payload,
-    generate_request_nonce, generate_root_key, hex_decode, sign_request, validate_client_id,
+    constant_time_token_eq, decrypt_payload, decrypt_payload_bytes, derive_client_id,
+    derive_enc_key, encrypt_payload, encrypt_payload_bytes, generate_request_nonce,
+    generate_root_key, hex_decode, sign_request, sign_request_bytes, validate_client_id,
     xaes_256_gcm_open, xaes_256_gcm_seal,
 };
 use cloudcookie_server::rate_limit::parse_trusted_proxies;
@@ -1126,4 +1127,125 @@ async fn test_rate_limit_trusted_proxy_headers_on_admin_routes() {
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), expected);
     }
+}
+
+fn encode_binary_frame(meta: &Value, raw_encrypted: &[u8]) -> Vec<u8> {
+    let meta_bytes = serde_json::to_vec(meta).unwrap();
+    let meta_len = u32::try_from(meta_bytes.len()).unwrap();
+    let mut out = Vec::with_capacity(8 + meta_bytes.len() + raw_encrypted.len());
+    out.extend_from_slice(b"CC01");
+    out.extend_from_slice(&meta_len.to_be_bytes());
+    out.extend_from_slice(&meta_bytes);
+    out.extend_from_slice(raw_encrypted);
+    out
+}
+
+fn decode_binary_frame(body: &[u8]) -> (Value, Vec<u8>) {
+    assert!(body.len() >= 8);
+    assert_eq!(&body[..4], b"CC01");
+    let meta_len = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+    assert!(8 + meta_len <= body.len());
+    let meta: Value = serde_json::from_slice(&body[8..8 + meta_len]).unwrap();
+    assert!(meta.get("encrypted").is_none());
+    (meta, body[8 + meta_len..].to_vec())
+}
+
+#[tokio::test]
+async fn test_binary_transport_mode_and_json_interop() {
+    const BINARY_MIME: &str = "application/vnd.cloudcookie.v1+bin";
+    let (app, _dir, _admin_token) =
+        setup_app_with_public_mode(true, true, 0, false, None, None);
+    let root_key = generate_root_key().unwrap();
+    let client_id = derive_client_id(&root_key).unwrap();
+
+    // 1. Binary update (with omitted action -> defaults to update)
+    let raw1 = encrypt_payload_bytes(&root_key, 2, 1, b"hello-binary-v1").unwrap();
+    let ts = Utc::now().timestamp();
+    let nonce = generate_request_nonce().unwrap();
+    let sig = sign_request_bytes(&root_key, "update", "2", Some(0), ts, &nonce, &raw1).unwrap();
+    let frame = encode_binary_frame(
+        &json!({
+            "client_id": client_id,
+            "slot": 2,
+            "expected_version": 0,
+            "timestamp": ts,
+            "nonce": nonce,
+            "signature": sig,
+        }),
+        &raw1,
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header(header::CONTENT_TYPE, BINARY_MIME)
+        .header(header::ACCEPT, format!("{BINARY_MIME}, application/json;q=0.9"))
+        .body(Body::from(frame))
+        .unwrap();
+    let (status, body) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["action"], "update");
+    assert_eq!(body["slot"], 2);
+    assert_eq!(body["version"], 1);
+
+    // 2. Binary GET (Accept: application/vnd.cloudcookie.v1+bin) returns binary frame
+    let req = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, format!("{BINARY_MIME}, application/json;q=0.9"))
+        .body(Body::from(signed_get_body(&root_key, 2, 0)))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        BINARY_MIME
+    );
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let (meta, got_raw) = decode_binary_frame(&bytes);
+    assert_eq!(meta["ok"], true);
+    assert_eq!(meta["action"], "get");
+    assert_eq!(meta["slot"], 2);
+    assert_eq!(meta["version"], 1);
+    assert_eq!(got_raw, raw1);
+    let pt = decrypt_payload_bytes(&root_key, 2, 1, &got_raw).unwrap();
+    assert_eq!(pt, b"hello-binary-v1");
+
+    // 3. Interop: JSON GET on data uploaded in binary mode returns JSON + base64
+    let req = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(signed_get_body(&root_key, 2, 0)))
+        .unwrap();
+    let (status, body) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let pt = decrypt_payload(&root_key, 2, 1, body["encrypted"].as_str().unwrap()).unwrap();
+    assert_eq!(pt, b"hello-binary-v1");
+
+    // 4. Conditional GET with not_modified=true still returns JSON even when binary Accept is sent
+    let mut cond_get: Value = serde_json::from_str(&signed_get_body(&root_key, 2, 0)).unwrap();
+    cond_get["if_none_match_version"] = json!(1);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, BINARY_MIME)
+        .body(Body::from(cond_get.to_string()))
+        .unwrap();
+    let (status, body) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["not_modified"], true);
+    assert!(body.get("encrypted").is_none());
+
+    // 5. Invalid binary frame (bad magic) -> 400 invalid_binary_frame
+    let req = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header(header::CONTENT_TYPE, BINARY_MIME)
+        .body(Body::from(b"BAD!0000{}".to_vec()))
+        .unwrap();
+    let (status, body) = json_response(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_binary_frame");
 }

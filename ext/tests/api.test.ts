@@ -1,7 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { ApiError, CloudCookieClient, type SlotVersionStore } from '../src/lib/api';
-import { deriveKeys, encryptSlot } from '../src/lib/crypto';
+import {
+  ApiError,
+  BINARY_MIME,
+  CloudCookieClient,
+  decodeBinaryFrame,
+  encodeBinaryFrame,
+  type SlotVersionStore,
+} from '../src/lib/api';
+import { base64Encode, deriveKeys, encryptSlot } from '../src/lib/crypto';
 
 const TEST_ROOT_KEY_A = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
 const TEST_ROOT_KEY_B = 'ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
@@ -33,7 +40,15 @@ function withMockFetch<T>(
 ): Promise<T> {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
-    const reqBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    let reqBody: Record<string, unknown>;
+    if (init?.body instanceof Uint8Array) {
+      const frame = decodeBinaryFrame(
+        init.body.buffer.slice(init.body.byteOffset, init.body.byteOffset + init.body.byteLength) as ArrayBuffer,
+      );
+      reqBody = { ...frame.meta, encrypted: base64Encode(frame.encrypted) };
+    } else {
+      reqBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    }
     const resBody = handler(reqBody);
     return new Response(JSON.stringify(resBody), {
       status: 200,
@@ -265,5 +280,113 @@ describe('CloudCookieClient rollback protection', () => {
         );
       },
     );
+  });
+
+  it('rejects binary frames whose metadata contains an encrypted field', () => {
+    const frame = encodeBinaryFrame({ ok: true, action: 'get', encrypted: 'AAAA' }, new Uint8Array(40));
+    assert.throws(
+      () =>
+        decodeBinaryFrame(
+          frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength) as ArrayBuffer,
+        ),
+      (err: unknown) => err instanceof ApiError && err.code === 'invalid_binary_frame',
+    );
+  });
+
+  it('sends/receives binary frames and falls back to JSON on 415', async () => {
+    const store = createMemoryVersionStore();
+    const client = new CloudCookieClient('https://bin.example.com', TEST_ROOT_KEY_A, store);
+    let storedBytes: Uint8Array | null = null;
+    const seenContentTypes: string[] = [];
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      seenContentTypes.push(headers.get('content-type') ?? '');
+      assert.ok((headers.get('accept') ?? '').includes(BINARY_MIME));
+
+      if (init?.body instanceof Uint8Array) {
+        const frame = decodeBinaryFrame(
+          init.body.buffer.slice(init.body.byteOffset, init.body.byteOffset + init.body.byteLength) as ArrayBuffer,
+        );
+        assert.equal(frame.meta.action, 'update');
+        assert.equal(frame.meta.encrypted, undefined);
+        storedBytes = new Uint8Array(frame.encrypted);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            action: 'update',
+            slot: frame.meta.slot,
+            version: 1,
+            updated_at: '2026-01-01T00:00:00Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      const req = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      assert.equal(req.action, 'get');
+      const binRes = encodeBinaryFrame(
+        {
+          ok: true,
+          action: 'get',
+          client_id: req.client_id,
+          slot: req.slot,
+          version: 1,
+          updated_at: '2026-01-01T00:00:00Z',
+        },
+        storedBytes!,
+      );
+      return new Response(binRes as BodyInit, {
+        status: 200,
+        headers: { 'Content-Type': BINARY_MIME },
+      });
+    }) as typeof fetch;
+
+    try {
+      const up = await client.updateSlot(1, 0, { hello: 'binary' });
+      assert.equal(up.version, 1);
+      assert.equal(seenContentTypes[0], BINARY_MIME);
+
+      const got = await client.getSlot<{ hello: string }>(1);
+      assert.equal(got.data.hello, 'binary');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // Verify automatic 415 fallback to JSON + Base64 for legacy servers
+    const legacyClient = new CloudCookieClient('https://legacy.example.com', TEST_ROOT_KEY_A, store);
+    const legacyContentTypes: string[] = [];
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const ct = headers.get('content-type') ?? '';
+      legacyContentTypes.push(ct);
+      if (ct === BINARY_MIME) {
+        return new Response(
+          JSON.stringify({ ok: false, error: 'unsupported_media_type', message: 'JSON only' }),
+          { status: 415, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      const req = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      assert.equal(typeof req.encrypted, 'string');
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          action: 'update',
+          slot: req.slot,
+          version: 1,
+          updated_at: '2026-01-01T00:00:00Z',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await legacyClient.updateSlot(2, 0, { hello: 'fallback' });
+      assert.equal(res.version, 1);
+      assert.deepEqual(legacyContentTypes, [BINARY_MIME, 'application/json']);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

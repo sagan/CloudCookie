@@ -1,6 +1,6 @@
 [package]
 name = "cloudcookie-server"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "CloudCookie server - E2E encrypted cookie sync with XAES-256-GCM and admin client authorization"
 

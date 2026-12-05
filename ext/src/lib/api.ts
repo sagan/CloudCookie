@@ -1,12 +1,71 @@
 import {
+  base64Encode,
   decryptSlot,
+  decryptSlotBytes,
   deriveKeys,
   type DerivedKeys,
-  encryptSlot,
+  encryptSlotBytes,
   generateRequestNonce,
   signSyncRequest,
 } from './crypto';
 import type { ListSlotEntry, SyncAction } from './types';
+
+export const BINARY_MIME = 'application/vnd.cloudcookie.v1+bin';
+const BINARY_HEADER_LEN = 8;
+const MAX_BINARY_META_BYTES = 64 * 1024;
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder('utf-8', { fatal: true });
+const unsupportedBinaryServers = new Set<string>();
+
+export function encodeBinaryFrame(
+  meta: Record<string, unknown>,
+  encrypted: Uint8Array,
+): Uint8Array {
+  const metaBytes = textEncoder.encode(JSON.stringify(meta));
+  const out = new Uint8Array(BINARY_HEADER_LEN + metaBytes.length + encrypted.length);
+  out[0] = 0x43; // 'C'
+  out[1] = 0x43; // 'C'
+  out[2] = 0x30; // '0'
+  out[3] = 0x31; // '1'
+  new DataView(out.buffer, out.byteOffset, BINARY_HEADER_LEN).setUint32(4, metaBytes.length, false);
+  out.set(metaBytes, BINARY_HEADER_LEN);
+  out.set(encrypted, BINARY_HEADER_LEN + metaBytes.length);
+  return out;
+}
+
+export function decodeBinaryFrame(buffer: ArrayBuffer): {
+  meta: Record<string, unknown>;
+  encrypted: Uint8Array;
+} {
+  const bytes = new Uint8Array(buffer);
+  if (
+    bytes.length < BINARY_HEADER_LEN ||
+    bytes[0] !== 0x43 ||
+    bytes[1] !== 0x43 ||
+    bytes[2] !== 0x30 ||
+    bytes[3] !== 0x31
+  ) {
+    throw new ApiError(200, 'invalid_binary_frame', 'Invalid binary frame magic header');
+  }
+  const metaLen = new DataView(bytes.buffer, bytes.byteOffset, BINARY_HEADER_LEN).getUint32(4, false);
+  if (metaLen === 0 || metaLen > MAX_BINARY_META_BYTES || BINARY_HEADER_LEN + metaLen > bytes.length) {
+    throw new ApiError(200, 'invalid_binary_frame', 'Invalid binary frame metadata length');
+  }
+  const metaJson = textDecoder.decode(bytes.subarray(BINARY_HEADER_LEN, BINARY_HEADER_LEN + metaLen));
+  const meta = JSON.parse(metaJson) as Record<string, unknown>;
+  if (meta === null || typeof meta !== 'object' || Array.isArray(meta)) {
+    throw new ApiError(200, 'invalid_binary_frame', 'Binary frame metadata must be a JSON object');
+  }
+  if ('encrypted' in meta) {
+    throw new ApiError(
+      200,
+      'invalid_binary_frame',
+      'Binary frame metadata must not contain encrypted field',
+    );
+  }
+  const encrypted = bytes.subarray(BINARY_HEADER_LEN + metaLen);
+  return { meta, encrypted };
+}
 
 export class ApiError extends Error {
   status: number;
@@ -117,16 +176,37 @@ export class CloudCookieClient {
     buildBody: (timestamp: number, nonce: string) => Record<string, unknown>,
     retryOnClockSkew = true,
   ): Promise<T> {
+    return this.postSyncRaw<T>(
+      action,
+      (timestamp, nonce) => ({
+        contentType: 'application/json',
+        body: JSON.stringify(buildBody(timestamp, nonce)),
+      }),
+      retryOnClockSkew,
+    );
+  }
+
+  private async postSyncRaw<T extends Record<string, unknown>>(
+    action: SyncAction,
+    buildRequest: (timestamp: number, nonce: string) => {
+      contentType: string;
+      body: string | Uint8Array;
+    },
+    retryOnClockSkew = true,
+  ): Promise<T> {
     const timestamp = this.nowSecs();
     const nonce = generateRequestNonce();
-    const body = buildBody(timestamp, nonce);
+    const { contentType, body } = buildRequest(timestamp, nonce);
 
     let response: Response;
     try {
       response = await fetch(`${this.serverUrl}/`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        headers: {
+          'Content-Type': contentType,
+          Accept: `${BINARY_MIME}, application/json;q=0.9`,
+        },
+        body: body as BodyInit,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -134,14 +214,31 @@ export class CloudCookieClient {
     }
 
     let json: Record<string, unknown>;
-    try {
-      json = (await response.json()) as Record<string, unknown>;
-    } catch {
-      throw new ApiError(
-        response.status,
-        'invalid_response',
-        `Server returned non-JSON response (HTTP ${response.status})`,
-      );
+    const respContentType = (response.headers.get('content-type') ?? '').toLowerCase();
+    if (response.ok && respContentType.includes(BINARY_MIME)) {
+      try {
+        const frame = decodeBinaryFrame(await response.arrayBuffer());
+        json = { ...frame.meta, encryptedBytes: frame.encrypted };
+      } catch (err) {
+        if (err instanceof ApiError) {
+          throw err;
+        }
+        throw new ApiError(
+          response.status,
+          'invalid_response',
+          `Server returned malformed binary frame (HTTP ${response.status})`,
+        );
+      }
+    } else {
+      try {
+        json = (await response.json()) as Record<string, unknown>;
+      } catch {
+        throw new ApiError(
+          response.status,
+          'invalid_response',
+          `Server returned non-JSON response (HTTP ${response.status})`,
+        );
+      }
     }
 
     if (!response.ok || json.ok !== true) {
@@ -159,7 +256,7 @@ export class CloudCookieClient {
         serverTime !== undefined
       ) {
         this.clockOffsetSecs = serverTime - Math.floor(Date.now() / 1000);
-        return this.postSync<T>(action, buildBody, false);
+        return this.postSyncRaw<T>(action, buildRequest, false);
       }
 
       throw new ApiError(response.status, code, message, { currentVersion, serverTime });
@@ -242,6 +339,7 @@ export class CloudCookieClient {
       client_id: string;
       slot: number;
       encrypted?: string;
+      encryptedBytes?: Uint8Array;
       not_modified?: boolean;
       updated_at: string;
       version: number;
@@ -298,12 +396,15 @@ export class CloudCookieClient {
       };
     }
 
-    if (typeof res.encrypted !== 'string' || !res.encrypted) {
+    // AAD must use locally derived clientId and requested slot
+    let plaintext: string;
+    if (res.encryptedBytes instanceof Uint8Array && res.encryptedBytes.length > 0) {
+      plaintext = decryptSlotBytes(this.keys.kEnc, this.clientId, slot, res.version, res.encryptedBytes);
+    } else if (typeof res.encrypted === 'string' && res.encrypted) {
+      plaintext = decryptSlot(this.keys.kEnc, this.clientId, slot, res.version, res.encrypted);
+    } else {
       throw new ApiError(200, 'protocol_mismatch', 'Response encrypted payload is missing');
     }
-
-    // AAD must use locally derived clientId and requested slot
-    const plaintext = decryptSlot(this.keys.kEnc, this.clientId, slot, res.version, res.encrypted);
     const data = JSON.parse(plaintext) as T;
 
     if (res.version > highestSeen) {
@@ -340,33 +441,88 @@ export class CloudCookieClient {
 
     const nextVersion = expectedVersion + 1;
     const plaintext = JSON.stringify(payload);
-    const encrypted = encryptSlot(this.keys.kEnc, this.clientId, slot, nextVersion, plaintext);
+    const encryptedBytes = encryptSlotBytes(this.keys.kEnc, this.clientId, slot, nextVersion, plaintext);
 
-    const res = await this.postSync<{
+    const sendUpdate = async (useBinary: boolean) => {
+      if (useBinary) {
+        return this.postSyncRaw<{
+          ok: true;
+          action: 'update';
+          slot: number;
+          version: number;
+          updated_at: string;
+        }>('update', (timestamp, nonce) => ({
+          contentType: BINARY_MIME,
+          body: encodeBinaryFrame(
+            {
+              action: 'update',
+              client_id: this.clientId,
+              slot,
+              expected_version: expectedVersion,
+              timestamp,
+              nonce,
+              signature: signSyncRequest({
+                skAuth: this.keys.skAuth,
+                action: 'update',
+                clientId: this.clientId,
+                slot,
+                expectedVersion,
+                timestamp,
+                nonce,
+                encryptedBytes,
+              }),
+            },
+            encryptedBytes,
+          ),
+        }));
+      }
+
+      const encrypted = base64Encode(encryptedBytes);
+      return this.postSync<{
+        ok: true;
+        action: 'update';
+        slot: number;
+        version: number;
+        updated_at: string;
+      }>('update', (timestamp, nonce) => ({
+        action: 'update',
+        client_id: this.clientId,
+        slot,
+        expected_version: expectedVersion,
+        timestamp,
+        nonce,
+        encrypted,
+        signature: signSyncRequest({
+          skAuth: this.keys.skAuth,
+          action: 'update',
+          clientId: this.clientId,
+          slot,
+          expectedVersion,
+          timestamp,
+          nonce,
+          encryptedBase64: encrypted,
+        }),
+      }));
+    };
+
+    const tryBinary = !unsupportedBinaryServers.has(this.serverUrl);
+    let res: {
       ok: true;
       action: 'update';
       slot: number;
       version: number;
       updated_at: string;
-    }>('update', (timestamp, nonce) => ({
-      action: 'update',
-      client_id: this.clientId,
-      slot,
-      expected_version: expectedVersion,
-      timestamp,
-      nonce,
-      encrypted,
-      signature: signSyncRequest({
-        skAuth: this.keys.skAuth,
-        action: 'update',
-        clientId: this.clientId,
-        slot,
-        expectedVersion,
-        timestamp,
-        nonce,
-        encryptedBase64: encrypted,
-      }),
-    }));
+    };
+    try {
+      res = await sendUpdate(tryBinary);
+    } catch (err) {
+      if (tryBinary && err instanceof ApiError && err.status === 415) {
+        unsupportedBinaryServers.add(this.serverUrl);
+        res = await sendUpdate(false);
+      } else {
+        throw err;
+      }
+    }
 
     if (res.slot !== slot || res.version !== nextVersion) {
       throw new ApiError(200, 'protocol_mismatch', 'Response slot or version mismatch');

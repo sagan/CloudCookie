@@ -207,6 +207,26 @@ pub fn xaes_256_gcm_open(
     .map_err(|_| CryptoError::DecryptionFailed)
 }
 
+/// Build the canonical UTF-8 message signed by the client for every `POST /` request,
+/// hashing `payload_bytes` directly as `<payload_sha256_hex>`.
+pub fn build_auth_message_bytes(
+    action: &str,
+    client_id: &str,
+    slot_or_all: &str,
+    expected_version: Option<u64>,
+    timestamp: i64,
+    nonce: &str,
+    payload_bytes: &[u8],
+) -> Vec<u8> {
+    let payload_hash = digest(&SHA256, payload_bytes);
+    let payload_hash_hex = hex_encode(payload_hash.as_ref());
+    let ver_str = expected_version.map_or_else(|| "-".to_string(), |v| v.to_string());
+    format!(
+        "cloudcookie-v1:{action}:{client_id}:{slot_or_all}:{ver_str}:{timestamp}:{nonce}:{payload_hash_hex}"
+    )
+    .into_bytes()
+}
+
 /// Build the canonical UTF-8 message signed by the client for every `POST /` request.
 pub fn build_auth_message(
     action: &str,
@@ -217,14 +237,41 @@ pub fn build_auth_message(
     nonce: &str,
     encrypted: Option<&str>,
 ) -> Vec<u8> {
-    let payload_bytes = encrypted.unwrap_or("").as_bytes();
-    let payload_hash = digest(&SHA256, payload_bytes);
-    let payload_hash_hex = hex_encode(payload_hash.as_ref());
-    let ver_str = expected_version.map_or_else(|| "-".to_string(), |v| v.to_string());
-    format!(
-        "cloudcookie-v1:{action}:{client_id}:{slot_or_all}:{ver_str}:{timestamp}:{nonce}:{payload_hash_hex}"
+    build_auth_message_bytes(
+        action,
+        client_id,
+        slot_or_all,
+        expected_version,
+        timestamp,
+        nonce,
+        encrypted.unwrap_or("").as_bytes(),
     )
-    .into_bytes()
+}
+
+/// Sign a sync request with the client's Ed25519 keypair derived from `root_key`
+/// using raw payload bytes (`b""` for non-update actions).
+pub fn sign_request_bytes(
+    root_key: &[u8; 32],
+    action: &str,
+    slot_or_all: &str,
+    expected_version: Option<u64>,
+    timestamp: i64,
+    nonce: &str,
+    payload_bytes: &[u8],
+) -> Result<String, CryptoError> {
+    let kp = derive_auth_keypair(root_key)?;
+    let client_id = hex_encode(kp.public_key().as_ref());
+    let msg = build_auth_message_bytes(
+        action,
+        &client_id,
+        slot_or_all,
+        expected_version,
+        timestamp,
+        nonce,
+        payload_bytes,
+    );
+    let sig = kp.sign(&msg);
+    Ok(hex_encode(sig.as_ref()))
 }
 
 /// Sign a sync request with the client's Ed25519 keypair derived from `root_key`.
@@ -237,19 +284,48 @@ pub fn sign_request(
     nonce: &str,
     encrypted: Option<&str>,
 ) -> Result<String, CryptoError> {
-    let kp = derive_auth_keypair(root_key)?;
-    let client_id = hex_encode(kp.public_key().as_ref());
-    let msg = build_auth_message(
+    sign_request_bytes(
+        root_key,
         action,
-        &client_id,
         slot_or_all,
         expected_version,
         timestamp,
         nonce,
-        encrypted,
+        encrypted.unwrap_or("").as_bytes(),
+    )
+}
+
+/// Verify an Ed25519 request signature against `client_id` using raw payload bytes.
+pub fn verify_request_signature_bytes(
+    client_id: &str,
+    action: &str,
+    slot_or_all: &str,
+    expected_version: Option<u64>,
+    timestamp: i64,
+    nonce: &str,
+    payload_bytes: &[u8],
+    signature_hex: &str,
+) -> Result<(), CryptoError> {
+    if !validate_client_id(client_id) {
+        return Err(CryptoError::InvalidClientId);
+    }
+    if !is_lowercase_hex(signature_hex, SIGNATURE_HEX_LEN) {
+        return Err(CryptoError::InvalidSignature);
+    }
+    let pk_bytes = hex_decode(client_id)?;
+    let sig_bytes = hex_decode(signature_hex)?;
+    let msg = build_auth_message_bytes(
+        action,
+        client_id,
+        slot_or_all,
+        expected_version,
+        timestamp,
+        nonce,
+        payload_bytes,
     );
-    let sig = kp.sign(&msg);
-    Ok(hex_encode(sig.as_ref()))
+    let pk = UnparsedPublicKey::new(&ED25519, &pk_bytes);
+    pk.verify(&msg, &sig_bytes)
+        .map_err(|_| CryptoError::InvalidSignature)
 }
 
 /// Verify an Ed25519 request signature against `client_id` (the 32-byte Ed25519 public key).
@@ -263,36 +339,26 @@ pub fn verify_request_signature(
     encrypted: Option<&str>,
     signature_hex: &str,
 ) -> Result<(), CryptoError> {
-    if !validate_client_id(client_id) {
-        return Err(CryptoError::InvalidClientId);
-    }
-    if !is_lowercase_hex(signature_hex, SIGNATURE_HEX_LEN) {
-        return Err(CryptoError::InvalidSignature);
-    }
-    let pk_bytes = hex_decode(client_id)?;
-    let sig_bytes = hex_decode(signature_hex)?;
-    let msg = build_auth_message(
-        action,
+    verify_request_signature_bytes(
         client_id,
+        action,
         slot_or_all,
         expected_version,
         timestamp,
         nonce,
-        encrypted,
-    );
-    let pk = UnparsedPublicKey::new(&ED25519, &pk_bytes);
-    pk.verify(&msg, &sig_bytes)
-        .map_err(|_| CryptoError::InvalidSignature)
+        encrypted.unwrap_or("").as_bytes(),
+        signature_hex,
+    )
 }
 
 /// Encrypt plaintext with XAES-256-GCM using a fresh 192-bit CSPRNG nonce
-/// and AAD bound to `(client_id, slot, version)`. Returns `base64(nonce || ciphertext || tag)`.
-pub fn encrypt_payload(
+/// and AAD bound to `(client_id, slot, version)`. Returns raw `nonce || ciphertext || tag`.
+pub fn encrypt_payload_bytes(
     root_key: &[u8; 32],
     slot: u32,
     version: u64,
     plaintext: &[u8],
-) -> Result<String, CryptoError> {
+) -> Result<Vec<u8>, CryptoError> {
     let client_id = derive_client_id(root_key)?;
     let enc_key_bytes = derive_enc_key(root_key)?;
 
@@ -307,7 +373,40 @@ pub fn encrypt_payload(
     let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ciphertext);
-    Ok(BASE64.encode(&out))
+    Ok(out)
+}
+
+/// Encrypt plaintext with XAES-256-GCM using a fresh 192-bit CSPRNG nonce
+/// and AAD bound to `(client_id, slot, version)`. Returns `base64(nonce || ciphertext || tag)`.
+pub fn encrypt_payload(
+    root_key: &[u8; 32],
+    slot: u32,
+    version: u64,
+    plaintext: &[u8],
+) -> Result<String, CryptoError> {
+    let raw = encrypt_payload_bytes(root_key, slot, version, plaintext)?;
+    Ok(BASE64.encode(&raw))
+}
+
+/// Decrypt a raw `nonce || ciphertext || tag` payload using `root_key`, `slot`, and `version`.
+pub fn decrypt_payload_bytes(
+    root_key: &[u8; 32],
+    slot: u32,
+    version: u64,
+    raw: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if raw.len() < MIN_ENCRYPTED_LEN {
+        return Err(CryptoError::PayloadTooShort);
+    }
+
+    let client_id = derive_client_id(root_key)?;
+    let enc_key_bytes = derive_enc_key(root_key)?;
+
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    nonce_bytes.copy_from_slice(&raw[..NONCE_LEN]);
+
+    let aad_bytes = build_aead_aad(&client_id, slot, version);
+    xaes_256_gcm_open(&enc_key_bytes, &nonce_bytes, &raw[NONCE_LEN..], &aad_bytes)
 }
 
 /// Decrypt a `base64(nonce || ciphertext || tag)` payload using `root_key`, `slot`, and `version`.
@@ -317,21 +416,10 @@ pub fn decrypt_payload(
     version: u64,
     encoded: &str,
 ) -> Result<Vec<u8>, CryptoError> {
-    let client_id = derive_client_id(root_key)?;
-    let enc_key_bytes = derive_enc_key(root_key)?;
-
     let raw = BASE64
         .decode(encoded.as_bytes())
         .map_err(|_| CryptoError::InvalidBase64)?;
-    if raw.len() < MIN_ENCRYPTED_LEN {
-        return Err(CryptoError::PayloadTooShort);
-    }
-
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    nonce_bytes.copy_from_slice(&raw[..NONCE_LEN]);
-
-    let aad_bytes = build_aead_aad(&client_id, slot, version);
-    xaes_256_gcm_open(&enc_key_bytes, &nonce_bytes, &raw[NONCE_LEN..], &aad_bytes)
+    decrypt_payload_bytes(root_key, slot, version, &raw)
 }
 
 pub fn is_lowercase_hex(s: &str, expected_len: usize) -> bool {
@@ -350,19 +438,39 @@ pub fn validate_request_nonce(nonce: &str) -> bool {
     is_lowercase_hex(nonce, AUTH_NONCE_HEX_LEN)
 }
 
-/// Validate that an opaque encrypted blob is valid base64 and has at least
-/// `NONCE_LEN + TAG_LEN` (40) decoded bytes and does not exceed `max_decoded_bytes`.
-pub fn validate_encrypted_blob(encoded: &str, max_decoded_bytes: usize) -> Result<usize, CryptoError> {
-    let raw = BASE64
-        .decode(encoded.as_bytes())
-        .map_err(|_| CryptoError::InvalidBase64)?;
+/// Validate that a raw encrypted blob has at least `NONCE_LEN + TAG_LEN` (40) bytes
+/// and does not exceed `max_bytes`.
+pub fn validate_raw_encrypted_blob(raw: &[u8], max_bytes: usize) -> Result<(), CryptoError> {
     if raw.len() < MIN_ENCRYPTED_LEN {
         return Err(CryptoError::PayloadTooShort);
     }
-    if raw.len() > max_decoded_bytes {
+    if raw.len() > max_bytes {
         return Err(CryptoError::PayloadTooLarge);
     }
-    Ok(raw.len())
+    Ok(())
+}
+
+/// Decode and validate a base64-encoded encrypted blob, returning the raw bytes.
+pub fn decode_and_validate_encrypted_blob(
+    encoded: &str,
+    max_decoded_bytes: usize,
+) -> Result<Vec<u8>, CryptoError> {
+    let raw = BASE64
+        .decode(encoded.as_bytes())
+        .map_err(|_| CryptoError::InvalidBase64)?;
+    validate_raw_encrypted_blob(&raw, max_decoded_bytes)?;
+    Ok(raw)
+}
+
+/// Encode raw encrypted bytes to standard Base64 for JSON responses.
+pub fn encode_encrypted_blob(raw: &[u8]) -> String {
+    BASE64.encode(raw)
+}
+
+/// Validate that an opaque encrypted blob is valid base64 and has at least
+/// `NONCE_LEN + TAG_LEN` (40) decoded bytes and does not exceed `max_decoded_bytes`.
+pub fn validate_encrypted_blob(encoded: &str, max_decoded_bytes: usize) -> Result<usize, CryptoError> {
+    decode_and_validate_encrypted_blob(encoded, max_decoded_bytes).map(|raw| raw.len())
 }
 
 /// Constant-time token comparison via SHA-256 digest comparison so neither

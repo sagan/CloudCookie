@@ -695,7 +695,11 @@ const App: React.FC = () => {
                 currentSlot={localState.using_slot}
                 activeHostname={activeHostname}
                 blacklistDomains={localState.blacklist_domains}
-                onRevalidateSlot={(slot) => revalidateSingleSlotFromServer(slot)}
+                onRevalidateSlot={(slot) =>
+                  slot === localState.using_slot
+                    ? Promise.resolve(null)
+                    : revalidateSingleSlotFromServer(slot)
+                }
               />
             )}
 

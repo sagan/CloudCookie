@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { CloudCookieClient } from '../src/lib/api';
+import { CloudCookieClient, decodeBinaryFrame } from '../src/lib/api';
 import {
   hashBookmarks,
   normalizeBookmarkTree,
   type BookmarkTreeNodeLike,
 } from '../src/lib/bookmarkCore';
-import { generateRootKey } from '../src/lib/crypto';
+import { base64Encode, generateRootKey } from '../src/lib/crypto';
 import { ensureBookmarksSlot, fetchBookmarksSlot, findBookmarksSlotId } from '../src/lib/slots';
 import { createSyncCoordinator } from '../src/lib/syncCore';
 import { DEFAULT_LOCAL_STATE, type LocalState, type Slot0Payload } from '../src/lib/types';
@@ -15,13 +15,24 @@ function makeMockFetch() {
   const slots = new Map<number, { encrypted: string; version: number; updated_at: string }>();
 
   const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
-    const body = JSON.parse(String(init?.body ?? '{}')) as {
+    let body: {
       action: string;
       client_id: string;
       slot?: number;
       expected_version?: number;
       encrypted?: string;
     };
+    if (init?.body instanceof Uint8Array) {
+      const frame = decodeBinaryFrame(
+        init.body.buffer.slice(init.body.byteOffset, init.body.byteOffset + init.body.byteLength) as ArrayBuffer,
+      );
+      body = {
+        ...(frame.meta as typeof body),
+        encrypted: base64Encode(frame.encrypted),
+      };
+    } else {
+      body = JSON.parse(String(init?.body ?? '{}')) as typeof body;
+    }
 
     if (body.action === 'list') {
       const list = Array.from(slots.entries()).map(([slot, entry]) => ({

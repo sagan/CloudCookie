@@ -29,6 +29,7 @@ type SyncResponse struct {
 	ClientID       string          `json:"client_id,omitempty"`
 	Slot           *uint32         `json:"slot,omitempty"`
 	Encrypted      string          `json:"encrypted,omitempty"`
+	EncryptedRaw   []byte          `json:"-"`
 	UpdatedAt      string          `json:"updated_at,omitempty"`
 	Version        uint64          `json:"version,omitempty"`
 	Slots          []ListSlotEntry `json:"slots,omitempty"`

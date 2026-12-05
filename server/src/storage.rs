@@ -1,6 +1,9 @@
 use crate::crypto::validate_client_id;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    params, types::ValueRef, Connection, OpenFlags, OptionalExtension, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -67,7 +70,7 @@ pub struct ClientRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredBlob {
     pub slot: u32,
-    pub encrypted: String,
+    pub encrypted: Vec<u8>,
     pub updated_at: DateTime<Utc>,
     pub version: u64,
 }
@@ -137,7 +140,7 @@ impl From<tokio::task::JoinError> for StorageError {
     }
 }
 
-const DB_SCHEMA_VERSION: u32 = 1;
+const DB_USER_VERSION: i32 = 1;
 const DB_FILE_NAME: &str = "cloudcookie.db";
 
 pub struct Storage {
@@ -330,7 +333,7 @@ impl Storage {
                      WHERE client_id = ?1 AND slot = ?2",
                     params![client_id, slot],
                     |row| {
-                        let encrypted: String = row.get(0)?;
+                        let encrypted: Vec<u8> = row.get(0)?;
                         let updated_at_str: String = row.get(1)?;
                         let version: i64 = row.get(2)?;
                         Ok((encrypted, updated_at_str, version))
@@ -356,7 +359,7 @@ impl Storage {
         client_id: &str,
         slot: u32,
         expected_version: u64,
-        encrypted: String,
+        encrypted: Vec<u8>,
     ) -> Result<StoredBlob, StorageError> {
         if !validate_client_id(client_id) {
             return Err(StorageError::InvalidClientId);
@@ -734,11 +737,7 @@ fn configure_connection(conn: &Connection, read_only: bool) -> Result<(), Storag
 
 fn init_schema(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_meta (
-             key TEXT PRIMARY KEY,
-             value TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS clients (
+        "CREATE TABLE IF NOT EXISTS clients (
              client_id TEXT PRIMARY KEY,
              status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'revoked')),
              label TEXT,
@@ -754,38 +753,127 @@ fn init_schema(conn: &Connection) -> Result<(), StorageError> {
              version INTEGER NOT NULL,
              updated_at TEXT NOT NULL,
              size_bytes INTEGER NOT NULL,
-             encrypted TEXT NOT NULL,
+             encrypted BLOB NOT NULL,
              PRIMARY KEY (client_id, slot),
              FOREIGN KEY (client_id) REFERENCES clients(client_id) ON DELETE CASCADE
          );",
     )?;
 
-    let existing_ver: Option<String> = conn
-        .query_row(
-            "SELECT value FROM schema_meta WHERE key = 'schema_version'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
+    run_migrations(conn)
+}
 
-    match existing_ver {
-        None => {
-            conn.execute(
-                "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
-                params![DB_SCHEMA_VERSION.to_string()],
-            )?;
-        }
-        Some(ver_str) => {
-            let ver: u32 = ver_str.parse().unwrap_or(0);
-            if ver == 0 || ver > DB_SCHEMA_VERSION {
-                return Err(StorageError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("unsupported database schema_version: {ver_str}"),
-                )));
-            }
-        }
+fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
+    let user_version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if user_version < 0 || user_version > DB_USER_VERSION {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unsupported database user_version: {user_version}"),
+        )));
     }
 
+    if user_version < 1 {
+        migrate_v0_to_v1(conn)?;
+    }
+
+    Ok(())
+}
+
+fn slots_encrypted_is_blob(conn: &Connection) -> Result<bool, StorageError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(slots)")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == "encrypted" {
+            let col_type: String = row.get(2)?;
+            return Ok(col_type.eq_ignore_ascii_case("BLOB"));
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_v0_to_v1(conn: &Connection) -> Result<(), StorageError> {
+    let needs_table_rebuild = !slots_encrypted_is_blob(conn)?;
+    let tx = conn.unchecked_transaction()?;
+
+    if needs_table_rebuild {
+        tx.execute_batch(
+            "CREATE TABLE slots_v1 (
+                 client_id TEXT NOT NULL,
+                 slot INTEGER NOT NULL,
+                 version INTEGER NOT NULL,
+                 updated_at TEXT NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 encrypted BLOB NOT NULL,
+                 PRIMARY KEY (client_id, slot),
+                 FOREIGN KEY (client_id) REFERENCES clients(client_id) ON DELETE CASCADE
+             );",
+        )?;
+
+        let mut migrated_rows: Vec<(String, i64, i64, String, Vec<u8>)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT client_id, slot, version, updated_at, encrypted FROM slots",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let client_id: String = row.get(0)?;
+                let slot: i64 = row.get(1)?;
+                let version: i64 = row.get(2)?;
+                let updated_at: String = row.get(3)?;
+                let raw_encrypted = match row.get_ref(4)? {
+                    ValueRef::Blob(b) => b.to_vec(),
+                    ValueRef::Text(t) => {
+                        let b64 = std::str::from_utf8(t).map_err(|e| {
+                            StorageError::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("invalid UTF-8 in slots.encrypted during v1 migration: {e}"),
+                            ))
+                        })?;
+                        BASE64.decode(b64.as_bytes()).map_err(|e| {
+                            StorageError::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("invalid base64 in slots.encrypted during v1 migration: {e}"),
+                            ))
+                        })?
+                    }
+                    other => {
+                        return Err(StorageError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("unexpected SQLite type for slots.encrypted: {:?}", other.data_type()),
+                        )));
+                    }
+                };
+                migrated_rows.push((client_id, slot, version, updated_at, raw_encrypted));
+            }
+        }
+
+        {
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO slots_v1 (client_id, slot, version, updated_at, size_bytes, encrypted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (client_id, slot, version, updated_at, raw_encrypted) in migrated_rows {
+                let size_bytes = i64::try_from(raw_encrypted.len()).unwrap_or(i64::MAX);
+                insert_stmt.execute(params![
+                    client_id,
+                    slot,
+                    version,
+                    updated_at,
+                    size_bytes,
+                    raw_encrypted,
+                ])?;
+            }
+        }
+
+        tx.execute_batch(
+            "DROP TABLE slots;
+             ALTER TABLE slots_v1 RENAME TO slots;",
+        )?;
+        tracing::info!("Migrated SQLite slots.encrypted from TEXT (base64) to BLOB (user_version=1)");
+    }
+
+    tx.pragma_update(None, "user_version", 1)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -854,19 +942,21 @@ fn maybe_migrate_legacy_json(data_dir: &Path, conn: &Connection) -> Result<(), S
                 }
                 if let Ok(blob_raw) = fs::read_to_string(&path) {
                     if let Ok(blob) = serde_json::from_str::<LegacyBlob>(&blob_raw) {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO slots
-                             (client_id, slot, version, updated_at, size_bytes, encrypted)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![
-                                cid,
-                                blob.slot,
-                                i64::try_from(blob.version).unwrap_or(i64::MAX),
-                                blob.updated_at.to_rfc3339(),
-                                i64::try_from(blob.encrypted.len()).unwrap_or(i64::MAX),
-                                blob.encrypted,
-                            ],
-                        )?;
+                        if let Ok(raw_encrypted) = BASE64.decode(blob.encrypted.as_bytes()) {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO slots
+                                 (client_id, slot, version, updated_at, size_bytes, encrypted)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![
+                                    cid,
+                                    blob.slot,
+                                    i64::try_from(blob.version).unwrap_or(i64::MAX),
+                                    blob.updated_at.to_rfc3339(),
+                                    i64::try_from(raw_encrypted.len()).unwrap_or(i64::MAX),
+                                    raw_encrypted,
+                                ],
+                            )?;
+                        }
                     }
                 }
             }
@@ -1017,7 +1107,7 @@ mod tests {
                 .await
                 .unwrap();
             storage
-                .put_blob(client_id, 1, 0, "dGVzdA==".to_string())
+                .put_blob(client_id, 1, 0, b"test".to_vec())
                 .await
                 .unwrap();
 
@@ -1046,7 +1136,7 @@ mod tests {
             assert_eq!(clients[0].slots.get(&1).unwrap().version, 1);
 
             let blob = reopened.get_blob(client_id, 1).await.unwrap().unwrap();
-            assert_eq!(blob.encrypted, "dGVzdA==");
+            assert_eq!(blob.encrypted, b"test");
             assert_eq!(blob.version, 1);
         }
     }
@@ -1100,7 +1190,79 @@ mod tests {
         assert_eq!(clients[0].label.as_deref(), Some("Migrated"));
         assert_eq!(clients[0].request_count, 5);
         let blob = storage.get_blob(client_id, 0).await.unwrap().unwrap();
-        assert_eq!(blob.encrypted, "bGVnYWN5");
+        assert_eq!(blob.encrypted, b"legacy");
         assert_eq!(blob.version, 2);
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_migration_v0_to_v1_converts_text_to_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join(DB_FILE_NAME);
+        let client_id = "efaa52e7bf7b356fcebcbde5b95fa9aa24d6d91bbe6dac4d06bc5679b1d3e31e";
+        let now = Utc::now().to_rfc3339();
+
+        // Create a legacy v0 SQLite database (user_version = 0, slots.encrypted = TEXT base64)
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO schema_meta (key, value) VALUES ('schema_version', '1');
+                 CREATE TABLE clients (
+                     client_id TEXT PRIMARY KEY,
+                     status TEXT NOT NULL,
+                     label TEXT,
+                     created_at TEXT NOT NULL,
+                     approved_at TEXT,
+                     last_seen_at TEXT NOT NULL,
+                     request_count INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE slots (
+                     client_id TEXT NOT NULL,
+                     slot INTEGER NOT NULL,
+                     version INTEGER NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     size_bytes INTEGER NOT NULL,
+                     encrypted TEXT NOT NULL,
+                     PRIMARY KEY (client_id, slot),
+                     FOREIGN KEY (client_id) REFERENCES clients(client_id) ON DELETE CASCADE
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clients (client_id, status, label, created_at, approved_at, last_seen_at, request_count)
+                 VALUES (?1, 'approved', 'v0', ?2, ?2, ?2, 1)",
+                params![client_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO slots (client_id, slot, version, updated_at, size_bytes, encrypted)
+                 VALUES (?1, 0, 3, ?2, 8, 'bGVnYWN5')",
+                params![client_id, now],
+            )
+            .unwrap();
+            let uv: i32 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(uv, 0);
+        }
+
+        // Open with Storage::load_or_init -> should migrate v0 -> v1
+        let storage = Storage::load_or_init(data_dir, 100, 1023, None, None).unwrap();
+        let blob = storage.get_blob(client_id, 0).await.unwrap().unwrap();
+        assert_eq!(blob.encrypted, b"legacy");
+        assert_eq!(blob.version, 3);
+
+        let clients = storage.list_clients(None).await;
+        assert_eq!(clients[0].slots.get(&0).unwrap().size_bytes, 6);
+
+        // Verify user_version is 1 and column type is BLOB
+        let conn = Connection::open(&db_path).unwrap();
+        let uv: i32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(uv, 1);
+        assert!(slots_encrypted_is_blob(&conn).unwrap());
     }
 }

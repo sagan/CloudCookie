@@ -6,11 +6,13 @@ import (
 	"crypto/cipher"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -315,5 +317,80 @@ func TestListSlotsUsesDataTimestampNotSlot0Metadata(t *testing.T) {
 	}
 	if slots[0].UpdatedAt != 1795700000123 {
 		t.Fatalf("slot 1 UpdatedAt after cache = %d, want 1795700000123", slots[0].UpdatedAt)
+	}
+}
+
+func TestClientBinaryFrameGet(t *testing.T) {
+	rootKeyHex := "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	rootKey, err := ParseRootKey(rootKeyHex)
+	if err != nil {
+		t.Fatalf("ParseRootKey: %v", err)
+	}
+	keys, err := DeriveKeys(rootKey)
+	if err != nil {
+		t.Fatalf("DeriveKeys: %v", err)
+	}
+
+	slot1JSON, _ := json.Marshal(SlotDataPayload{
+		SchemaVersion: 1,
+		Slot:          1,
+		InstanceName:  "BinarySlot",
+		UpdatedAt:     1795700000999,
+		CookieCount:   1,
+		DomainCount:   1,
+		Cookies: map[string][]SerializedCookie{
+			"bin.example.org": {{Name: "sid", Value: "abc", Domain: "bin.example.org", Path: "/", HostOnly: true}},
+		},
+	})
+	encB64 := encryptForTest(t, keys.EncKey, keys.ClientID, 1, 2, slot1JSON)
+	encRaw, err := base64.StdEncoding.DecodeString(encB64)
+	if err != nil {
+		t.Fatalf("decode base64: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept"), BinaryMIME) {
+			t.Fatalf("Accept header %q missing %s", r.Header.Get("Accept"), BinaryMIME)
+		}
+		var req SyncRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		metaBytes, _ := json.Marshal(SyncResponse{
+			OK:       true,
+			Action:   "get",
+			ClientID: req.ClientID,
+			Slot:     req.Slot,
+			Version:  2,
+		})
+		frame := make([]byte, 8+len(metaBytes)+len(encRaw))
+		copy(frame[:4], "CC01")
+		binary.BigEndian.PutUint32(frame[4:8], uint32(len(metaBytes)))
+		copy(frame[8:8+len(metaBytes)], metaBytes)
+		copy(frame[8+len(metaBytes):], encRaw)
+
+		w.Header().Set("Content-Type", BinaryMIME)
+		_, _ = w.Write(frame)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		ServerURL: srv.URL,
+		E2EKey:    rootKeyHex,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	data, ver, err := client.GetSlotData(context.Background(), 1, false)
+	if err != nil {
+		t.Fatalf("GetSlotData: %v", err)
+	}
+	if ver != 2 {
+		t.Fatalf("version = %d, want 2", ver)
+	}
+	if data.InstanceName != "BinarySlot" || len(data.Cookies["bin.example.org"]) != 1 {
+		t.Fatalf("unexpected decrypted data: %+v", data)
 	}
 }

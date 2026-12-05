@@ -9,6 +9,7 @@ import {
   type CookieExportFormat,
 } from '../../../lib/cookieExport';
 import { collectLocalCookies, importCookies } from '../../../lib/cookies';
+import { collectLocalStorageForUpload } from '../../../lib/localStorageSync';
 import { selectSlotsForImportTab } from '../../../lib/cookieFreshness';
 import { extractHostnameFromUrl, filterDomainsForMode, getBaseDomain } from '../../../lib/domains';
 import type { ListSlotEntry, Slot0Payload, SlotDataPayload } from '../../../lib/types';
@@ -98,6 +99,28 @@ export const ImportView: React.FC<ImportViewProps> = ({
     [activeHostname],
   );
 
+  const buildSelfSlotPayload = useCallback(async (): Promise<SlotDataPayload> => {
+    const localStorageDomains = meta.local_storage_domains ?? [];
+    const [cookieRes, localStorageData] = await Promise.all([
+      collectLocalCookies(blacklistDomains),
+      localStorageDomains.length > 0
+        ? collectLocalStorageForUpload(localStorageDomains).catch(() => ({}))
+        : Promise.resolve({}),
+    ]);
+    const selfEntry = meta.slots[String(currentSlot)];
+    return {
+      schema_version: 1,
+      type: 'cookies',
+      slot: currentSlot,
+      instance_name: selfEntry?.name ?? `Slot ${currentSlot}`,
+      updated_at: Date.now(),
+      cookie_count: cookieRes.cookieCount,
+      domain_count: cookieRes.domainCount,
+      cookies: cookieRes.cookies,
+      ...(Object.keys(localStorageData).length > 0 ? { local_storage: localStorageData } : {}),
+    };
+  }, [blacklistDomains, currentSlot, meta]);
+
   const loadSlot = useCallback(
     async (slot: number) => {
       const seq = ++loadSeqRef.current;
@@ -106,24 +129,28 @@ export const ImportView: React.FC<ImportViewProps> = ({
       setActionResult(null);
       setOpenCopyMenuId(null);
 
-      const isSelf = slot === currentSlot;
-      const hasCached = !isSelf && Boolean(cachedSlotsRef.current[String(slot)]);
-
-      if (isSelf) {
-        setSelfSlotData(null);
-        setLoading(true);
-      } else if (!hasCached) {
-        setLoading(true);
-      } else {
+      // Self slot always reads live local browser cookies and never downloads from server.
+      if (slot === currentSlot) {
         setLoading(false);
+        try {
+          const payload = await buildSelfSlotPayload();
+          if (seq !== loadSeqRef.current) return;
+          setSelfSlotData(payload);
+          setLocalCookieDomains(Object.keys(payload.cookies));
+        } catch (err) {
+          if (seq !== loadSeqRef.current) return;
+          setSelfSlotData(null);
+          setError(err instanceof Error ? err.message : String(err));
+        }
+        return;
       }
+
+      const hasCached = Boolean(cachedSlotsRef.current[String(slot)]);
+      setLoading(!hasCached);
 
       try {
         const entry = await onRevalidateSlot(slot);
         if (seq !== loadSeqRef.current) return;
-        if (isSelf) {
-          setSelfSlotData(entry ? (entry.data as SlotDataPayload) : null);
-        }
         if (!entry) {
           setError('This slot has not uploaded any cookies yet.');
         }
@@ -140,15 +167,16 @@ export const ImportView: React.FC<ImportViewProps> = ({
         }
       }
     },
-    [currentSlot, onRevalidateSlot],
+    [currentSlot, buildSelfSlotPayload, onRevalidateSlot],
   );
 
   useEffect(() => {
     let cancelled = false;
-    void collectLocalCookies(blacklistDomains)
-      .then((res) => {
+    void buildSelfSlotPayload()
+      .then((payload) => {
         if (!cancelled) {
-          setLocalCookieDomains(Object.keys(res.cookies));
+          setSelfSlotData(payload);
+          setLocalCookieDomains(Object.keys(payload.cookies));
         }
       })
       .catch(() => {
@@ -159,7 +187,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [blacklistDomains]);
+  }, [buildSelfSlotPayload]);
 
   const { displayedSlots, latestSlotId } = useMemo(
     () =>
@@ -418,8 +446,8 @@ export const ImportView: React.FC<ImportViewProps> = ({
         <div className="flex flex-wrap gap-1.5">
           {displayedSlots.map((s) => {
             const active = selectedSlot === s.slot;
-            const hasData = serverSlots.has(s.slot) || Boolean(cachedSlots[String(s.slot)]);
             const isSelf = s.slot === currentSlot;
+            const hasData = isSelf || serverSlots.has(s.slot) || Boolean(cachedSlots[String(s.slot)]);
             const isLatest = s.slot === latestSlotId;
             return (
               <button
@@ -533,7 +561,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
                   </div>
                 </div>
                 <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                  Snapshot: {new Date(slotData.updated_at).toLocaleString()}
+                  {isSelfSlot ? 'Live' : 'Snapshot'}: {new Date(slotData.updated_at).toLocaleString()}
                 </div>
               </div>
 
@@ -597,7 +625,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
                     {slotData.cookie_count} cookies · {slotData.domain_count} websites
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Snapshot: {new Date(slotData.updated_at).toLocaleString()}
+                    {isSelfSlot ? 'Live' : 'Snapshot'}: {new Date(slotData.updated_at).toLocaleString()}
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">

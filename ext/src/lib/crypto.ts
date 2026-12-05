@@ -121,14 +121,14 @@ export function base64Decode(b64: string): Uint8Array {
   return bytes;
 }
 
-export function encryptSlot(
+export function encryptSlotBytes(
   kEnc: Uint8Array,
   clientId: string,
   slot: number,
   version: number,
   plaintextUtf8: string,
   nonceOverride?: Uint8Array,
-): string {
+): Uint8Array {
   const nonce = nonceOverride ? new Uint8Array(nonceOverride) : new Uint8Array(24);
   if (!nonceOverride) {
     crypto.getRandomValues(nonce);
@@ -144,17 +144,29 @@ export function encryptSlot(
   const plaintext = utf8ToBytes(plaintextUtf8);
 
   const ciphertextAndTag = gcm(kx, n2, aad).encrypt(plaintext);
-  return base64Encode(concatBytes(nonce, ciphertextAndTag));
+  return concatBytes(nonce, ciphertextAndTag);
 }
 
-export function decryptSlot(
+export function encryptSlot(
   kEnc: Uint8Array,
   clientId: string,
   slot: number,
   version: number,
-  encryptedBase64: string,
+  plaintextUtf8: string,
+  nonceOverride?: Uint8Array,
 ): string {
-  const raw = base64Decode(encryptedBase64);
+  return base64Encode(
+    encryptSlotBytes(kEnc, clientId, slot, version, plaintextUtf8, nonceOverride),
+  );
+}
+
+export function decryptSlotBytes(
+  kEnc: Uint8Array,
+  clientId: string,
+  slot: number,
+  version: number,
+  raw: Uint8Array,
+): string {
   if (raw.length < 40) {
     throw new Error('Encrypted payload is too short (minimum 40 bytes)');
   }
@@ -169,6 +181,16 @@ export function decryptSlot(
   return new TextDecoder('utf-8', { fatal: true }).decode(plaintext);
 }
 
+export function decryptSlot(
+  kEnc: Uint8Array,
+  clientId: string,
+  slot: number,
+  version: number,
+  encryptedBase64: string,
+): string {
+  return decryptSlotBytes(kEnc, clientId, slot, version, base64Decode(encryptedBase64));
+}
+
 export function signSyncRequest(params: {
   skAuth: Uint8Array;
   action: SyncAction;
@@ -178,16 +200,21 @@ export function signSyncRequest(params: {
   timestamp: number;
   nonce: string;
   encryptedBase64?: string;
+  encryptedBytes?: Uint8Array;
 }): string {
   const slotStr = String(params.slot);
   const expectedVersionStr =
     params.action === 'update' && params.expectedVersion !== undefined
       ? String(params.expectedVersion)
       : '-';
-  const payloadHashHex =
-    params.action === 'update' && params.encryptedBase64 !== undefined
-      ? bytesToHex(sha256(utf8ToBytes(params.encryptedBase64)))
-      : EMPTY_SHA256_HEX;
+  let payloadHashHex = EMPTY_SHA256_HEX;
+  if (params.action === 'update') {
+    if (params.encryptedBytes !== undefined) {
+      payloadHashHex = bytesToHex(sha256(params.encryptedBytes));
+    } else if (params.encryptedBase64 !== undefined) {
+      payloadHashHex = bytesToHex(sha256(utf8ToBytes(params.encryptedBase64)));
+    }
+  }
 
   const message = `cloudcookie-v1:${params.action}:${params.clientId}:${slotStr}:${expectedVersionStr}:${params.timestamp}:${params.nonce}:${payloadHashHex}`;
   const sig = ed25519.sign(utf8ToBytes(message), params.skAuth);

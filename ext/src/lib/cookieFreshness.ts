@@ -159,7 +159,7 @@ export function selectSlotsForImportTab(params: {
       let selfMatches = false;
       if (selfPayload) {
         selfMatches = getSiteCookieFreshnessScore(selfPayload, mode, activeHostname) !== null;
-      } else if (selfDomains && serverSlots.has(currentSlot) && activeHostname) {
+      } else if (selfDomains && activeHostname) {
         selfMatches = filterDomainsForMode(selfDomains, mode, activeHostname).length > 0;
       }
       if (selfMatches) {

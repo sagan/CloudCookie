@@ -1,15 +1,16 @@
 use crate::crypto::{
-    constant_time_token_eq, validate_client_id, validate_encrypted_blob, validate_request_nonce,
-    verify_request_signature,
+    constant_time_token_eq, decode_and_validate_encrypted_blob, encode_encrypted_blob,
+    validate_client_id, validate_raw_encrypted_blob, validate_request_nonce,
+    verify_request_signature_bytes,
 };
 use crate::rate_limit::{
     rate_limit_middleware, rate_limited_response, ClientIp, IpCidr, RateLimiter,
 };
 use crate::storage::{ClientStatus, Storage, StorageError};
 use axum::{
-    body::Body,
-    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Query, State},
-    http::{header, Request, StatusCode},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{header, HeaderMap, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, patch, post},
@@ -61,6 +62,10 @@ impl NonceCache {
 const ADMIN_HTML: &str = include_str!("admin.html");
 const FAVICON_ICO: &[u8] = include_bytes!("favicon.ico");
 const FAVICON_SVG: &str = include_str!("favicon.svg");
+const BINARY_MIME: &str = "application/vnd.cloudcookie.v1+bin";
+const BINARY_MAGIC: &[u8; 4] = b"CC01";
+const BINARY_HEADER_LEN: usize = 8;
+const MAX_BINARY_META_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -310,22 +315,183 @@ async fn charge_ip_limit(limiter: Option<&RateLimiter>, client_ip: Option<Client
     None
 }
 
+enum SyncPayload {
+    Base64(String),
+    Raw(Vec<u8>),
+}
+
+impl SyncPayload {
+    fn as_sig_bytes(&self) -> &[u8] {
+        match self {
+            SyncPayload::Base64(s) => s.as_bytes(),
+            SyncPayload::Raw(b) => b.as_slice(),
+        }
+    }
+}
+
+struct ParsedSyncRequest {
+    req: SyncRequest,
+    payload: Option<SyncPayload>,
+}
+
+fn content_type_is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let mime = s.split(';').next().unwrap_or("").trim();
+            mime.eq_ignore_ascii_case("application/json") || mime.ends_with("+json")
+        })
+        .unwrap_or(false)
+}
+
+fn content_type_is_binary(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let mime = s.split(';').next().unwrap_or("").trim();
+            mime.eq_ignore_ascii_case(BINARY_MIME)
+        })
+        .unwrap_or(false)
+}
+
+fn accept_header_supports_binary(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.split(',').any(|item| {
+                let mut parts = item.split(';');
+                let mime = parts.next().unwrap_or("").trim();
+                if !mime.eq_ignore_ascii_case(BINARY_MIME) {
+                    return false;
+                }
+                for param in parts {
+                    let param = param.trim();
+                    if let Some(q_val) = param.strip_prefix("q=") {
+                        if let Ok(q) = q_val.trim().parse::<f32>() {
+                            return q > 0.0;
+                        }
+                    }
+                }
+                true
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn parse_binary_sync_request(body: &[u8]) -> Result<ParsedSyncRequest, Response> {
+    if body.len() < BINARY_HEADER_LEN || &body[..4] != BINARY_MAGIC {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_binary_frame",
+            "Binary frame must start with magic 'CC01' and 4-byte meta_len",
+        ));
+    }
+    let meta_len = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+    if meta_len == 0 || meta_len > MAX_BINARY_META_BYTES {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_binary_frame",
+            "Binary frame meta_len is out of allowed range",
+        ));
+    }
+    let meta_end = BINARY_HEADER_LEN + meta_len;
+    if meta_end > body.len() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_binary_frame",
+            "Binary frame truncated before end of JSON metadata",
+        ));
+    }
+    let mut req: SyncRequest = serde_json::from_slice(&body[BINARY_HEADER_LEN..meta_end]).map_err(|e| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_binary_frame",
+            format!("Invalid JSON metadata in binary frame: {e}"),
+        )
+    })?;
+    if req.encrypted.is_some() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_binary_frame",
+            "Binary frame JSON metadata must not contain encrypted field",
+        ));
+    }
+    let raw_encrypted = &body[meta_end..];
+    let payload = if raw_encrypted.is_empty() {
+        None
+    } else {
+        Some(SyncPayload::Raw(raw_encrypted.to_vec()))
+    };
+    req.encrypted = None;
+    Ok(ParsedSyncRequest { req, payload })
+}
+
+fn build_binary_frame_response(meta: serde_json::Value, encrypted: &[u8]) -> Response {
+    let meta_bytes = serde_json::to_vec(&meta).expect("serialize binary response metadata");
+    let meta_len = u32::try_from(meta_bytes.len()).expect("metadata fits in u32");
+    let mut buf = Vec::with_capacity(BINARY_HEADER_LEN + meta_bytes.len() + encrypted.len());
+    buf.extend_from_slice(BINARY_MAGIC);
+    buf.extend_from_slice(&meta_len.to_be_bytes());
+    buf.extend_from_slice(&meta_bytes);
+    buf.extend_from_slice(encrypted);
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, BINARY_MIME)],
+        buf,
+    )
+        .into_response()
+}
+
 async fn handle_sync(
     State(state): State<AppState>,
     limiter: Option<Extension<RateLimiter>>,
     client_ip: Option<Extension<ClientIp>>,
-    payload: Result<Json<SyncRequest>, JsonRejection>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
     let limiter = limiter.map(|Extension(l)| l);
     let client_ip = client_ip.map(|Extension(ip)| ip);
+    let accepts_binary = accept_header_supports_binary(&headers);
 
-    let mut res = match payload {
-        Ok(Json(req)) => handle_sync_inner(state, req, limiter.as_ref(), client_ip).await,
-        Err(rejection) => {
+    let parsed = if content_type_is_binary(&headers) {
+        parse_binary_sync_request(&body)
+    } else if content_type_is_json(&headers) {
+        serde_json::from_slice::<SyncRequest>(&body)
+            .map(|mut req| {
+                let payload = req.encrypted.take().map(SyncPayload::Base64);
+                ParsedSyncRequest { req, payload }
+            })
+            .map_err(|e| {
+                error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    format!("Invalid JSON request body: {e}"),
+                )
+            })
+    } else {
+        Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({
+                "ok": false,
+                "error": "unsupported_media_type",
+                "message": "Content-Type must be application/json or application/vnd.cloudcookie.v1+bin",
+            })),
+        )
+            .into_response())
+    };
+
+    let mut res = match parsed {
+        Ok(parsed_req) => {
+            handle_sync_inner(state, parsed_req, accepts_binary, limiter.as_ref(), client_ip).await
+        }
+        Err(err_res) => {
             if let Some(limit_res) = charge_ip_limit(limiter.as_ref(), client_ip).await {
                 limit_res
             } else {
-                rejection.into_response()
+                err_res
             }
         }
     };
@@ -333,13 +499,16 @@ async fn handle_sync(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
+    res.headers_mut()
+        .insert(header::VARY, header::HeaderValue::from_static("Accept"));
     res
 }
 
 fn verify_sync_request<'a>(
     state: &AppState,
-    req: &'a SyncRequest,
+    parsed: &'a ParsedSyncRequest,
 ) -> Result<(SyncAction, Option<u64>, i64, &'a str), Response> {
+    let req = &parsed.req;
     if !validate_client_id(&req.client_id) {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -348,7 +517,7 @@ fn verify_sync_request<'a>(
         ));
     }
 
-    let action = match (req.action, req.encrypted.as_ref()) {
+    let action = match (req.action, parsed.payload.as_ref()) {
         (Some(a), _) => a,
         (None, Some(_)) => SyncAction::Update,
         (None, None) => SyncAction::Get,
@@ -420,7 +589,7 @@ fn verify_sync_request<'a>(
                     "expected_version field is required for update action",
                 ));
             };
-            if req.encrypted.is_none() {
+            if parsed.payload.is_none() {
                 return Err(error_response(
                     StatusCode::BAD_REQUEST,
                     "missing_encrypted",
@@ -430,7 +599,7 @@ fn verify_sync_request<'a>(
             Some(ver)
         }
         SyncAction::Get | SyncAction::Delete | SyncAction::List => {
-            if req.encrypted.is_some() {
+            if parsed.payload.is_some() {
                 return Err(error_response(
                     StatusCode::BAD_REQUEST,
                     "unexpected_encrypted",
@@ -442,14 +611,18 @@ fn verify_sync_request<'a>(
     };
 
     // Verify stateless Ed25519 signature over canonical request fields
-    if verify_request_signature(
+    let sig_payload_bytes = parsed
+        .payload
+        .as_ref()
+        .map_or(&[][..], SyncPayload::as_sig_bytes);
+    if verify_request_signature_bytes(
         &req.client_id,
         action.as_str(),
         &slot_or_all,
         expected_version,
         timestamp,
         nonce,
-        req.encrypted.as_deref(),
+        sig_payload_bytes,
         &req.signature,
     )
     .is_err()
@@ -466,11 +639,12 @@ fn verify_sync_request<'a>(
 
 async fn handle_sync_inner(
     state: AppState,
-    req: SyncRequest,
+    parsed: ParsedSyncRequest,
+    accepts_binary: bool,
     limiter: Option<&RateLimiter>,
     client_ip: Option<ClientIp>,
 ) -> Response {
-    let (action, expected_version, now_secs, nonce) = match verify_sync_request(&state, &req) {
+    let (action, expected_version, now_secs, nonce) = match verify_sync_request(&state, &parsed) {
         Ok(verified) => verified,
         Err(err_res) => {
             if let Some(limit_res) = charge_ip_limit(limiter, client_ip).await {
@@ -479,6 +653,7 @@ async fn handle_sync_inner(
             return err_res;
         }
     };
+    let req = &parsed.req;
 
     if let Some(limiter) = limiter {
         if let Err(retry_after) = limiter.check_client(&req.client_id).await {
@@ -572,17 +747,33 @@ async fn handle_sync_inner(
                 Some(SlotParam::All) => unreachable!("checked above"),
             };
             let exp_ver = expected_version.expect("checked above");
-            let encrypted = req.encrypted.expect("checked above");
-            if let Err(e) = validate_encrypted_blob(&encrypted, state.max_body_bytes) {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_encrypted_payload",
-                    format!("Invalid encrypted payload: {e}"),
-                );
-            }
+            let raw_encrypted = match parsed.payload.expect("checked above") {
+                SyncPayload::Base64(encoded) => {
+                    match decode_and_validate_encrypted_blob(&encoded, state.max_body_bytes) {
+                        Ok(raw) => raw,
+                        Err(e) => {
+                            return error_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_encrypted_payload",
+                                format!("Invalid encrypted payload: {e}"),
+                            );
+                        }
+                    }
+                }
+                SyncPayload::Raw(raw) => {
+                    if let Err(e) = validate_raw_encrypted_blob(&raw, state.max_body_bytes) {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_encrypted_payload",
+                            format!("Invalid encrypted payload: {e}"),
+                        );
+                    }
+                    raw
+                }
+            };
             match state
                 .storage
-                .put_blob(&req.client_id, slot, exp_ver, encrypted)
+                .put_blob(&req.client_id, slot, exp_ver, raw_encrypted)
                 .await
             {
                 Ok(blob) => (
@@ -653,6 +844,18 @@ async fn handle_sync_inner(
                             })),
                         )
                             .into_response()
+                    } else if accepts_binary {
+                        build_binary_frame_response(
+                            json!({
+                                "ok": true,
+                                "action": "get",
+                                "client_id": req.client_id,
+                                "slot": blob.slot,
+                                "updated_at": blob.updated_at.to_rfc3339(),
+                                "version": blob.version,
+                            }),
+                            &blob.encrypted,
+                        )
                     } else {
                         (
                             StatusCode::OK,
@@ -661,7 +864,7 @@ async fn handle_sync_inner(
                                 "action": "get",
                                 "client_id": req.client_id,
                                 "slot": blob.slot,
-                                "encrypted": blob.encrypted,
+                                "encrypted": encode_encrypted_blob(&blob.encrypted),
                                 "updated_at": blob.updated_at.to_rfc3339(),
                                 "version": blob.version,
                             })),

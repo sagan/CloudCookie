@@ -3,6 +3,7 @@ package cloudcookie
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	// BinaryMIME is the Content-Type / Accept media type for CloudCookie v1 binary frames.
+	BinaryMIME         = "application/vnd.cloudcookie.v1+bin"
+	binaryMagic        = "CC01"
+	binaryHeaderLen    = 8
+	maxBinaryMetaBytes = 64 * 1024
 )
 
 // Config configures a CloudCookie read-only client.
@@ -173,7 +182,7 @@ func (c *Client) doSyncOnce(ctx context.Context, action string, slot *uint32) (*
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set("Accept", BinaryMIME+", application/json;q=0.9")
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
@@ -187,7 +196,12 @@ func (c *Client) doSyncOnce(ctx context.Context, action string, slot *uint32) (*
 	}
 
 	var syncResp SyncResponse
-	if err := json.Unmarshal(respBytes, &syncResp); err != nil {
+	respContentType := strings.ToLower(httpResp.Header.Get("Content-Type"))
+	if httpResp.StatusCode == http.StatusOK && strings.Contains(respContentType, BinaryMIME) {
+		if err := decodeBinaryFrame(respBytes, &syncResp); err != nil {
+			return nil, fmt.Errorf("invalid binary frame response: %w", err)
+		}
+	} else if err := json.Unmarshal(respBytes, &syncResp); err != nil {
 		return nil, fmt.Errorf("invalid json response (status %d): %w", httpResp.StatusCode, err)
 	}
 
@@ -214,6 +228,31 @@ func (c *Client) doSyncOnce(ctx context.Context, action string, slot *uint32) (*
 	}
 
 	return &syncResp, nil
+}
+
+func decodeBinaryFrame(data []byte, out *SyncResponse) error {
+	if len(data) < binaryHeaderLen || string(data[:4]) != binaryMagic {
+		return errors.New("missing CC01 binary frame magic header")
+	}
+	metaLen := int(binary.BigEndian.Uint32(data[4:8]))
+	if metaLen <= 0 || metaLen > maxBinaryMetaBytes || binaryHeaderLen+metaLen > len(data) {
+		return fmt.Errorf("invalid binary frame meta_len %d", metaLen)
+	}
+	if err := json.Unmarshal(data[binaryHeaderLen:binaryHeaderLen+metaLen], out); err != nil {
+		return fmt.Errorf("unmarshal binary frame metadata: %w", err)
+	}
+	if out.Encrypted != "" {
+		return errors.New("binary frame metadata must not contain encrypted field")
+	}
+	out.EncryptedRaw = data[binaryHeaderLen+metaLen:]
+	return nil
+}
+
+func (c *Client) decryptSyncResponse(slot uint32, resp *SyncResponse) ([]byte, error) {
+	if len(resp.EncryptedRaw) > 0 {
+		return DecryptSlotBytes(c.keys.EncKey, c.keys.ClientID, slot, resp.Version, resp.EncryptedRaw)
+	}
+	return DecryptSlot(c.keys.EncKey, c.keys.ClientID, slot, resp.Version, resp.Encrypted)
 }
 
 // ListServerSlots calls the "list" action on the server.
@@ -247,7 +286,7 @@ func (c *Client) GetMeta(ctx context.Context, refresh bool) (*Slot0Payload, erro
 		return nil, err
 	}
 
-	plain, err := DecryptSlot(c.keys.EncKey, c.keys.ClientID, 0, resp.Version, resp.Encrypted)
+	plain, err := c.decryptSyncResponse(0, resp)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt slot 0: %w", err)
 	}
@@ -285,7 +324,7 @@ func (c *Client) GetSlotData(ctx context.Context, slot uint32, refresh bool) (*S
 		return nil, 0, err
 	}
 
-	plain, err := DecryptSlot(c.keys.EncKey, c.keys.ClientID, slot, resp.Version, resp.Encrypted)
+	plain, err := c.decryptSyncResponse(slot, resp)
 	if err != nil {
 		return nil, 0, fmt.Errorf("decrypt slot %d: %w", slot, err)
 	}
@@ -484,7 +523,7 @@ func (c *Client) GetBookmarks(ctx context.Context, refresh bool) (*BookmarkSlotP
 		return nil, 0, err
 	}
 
-	plain, err := DecryptSlot(c.keys.EncKey, c.keys.ClientID, slotID, resp.Version, resp.Encrypted)
+	plain, err := c.decryptSyncResponse(slotID, resp)
 	if err != nil {
 		return nil, 0, fmt.Errorf("decrypt bookmarks slot %d: %w", slotID, err)
 	}

@@ -157,12 +157,8 @@ func xaesDeriveSubkey(key [32]byte, nonce []byte) ([32]byte, [12]byte, error) {
 	return kx, n2, nil
 }
 
-// DecryptSlot decrypts a base64-encoded XAES-256-GCM payload with AAD bound to clientID, slot, and version.
-func DecryptSlot(encKey [32]byte, clientID string, slot uint32, version uint64, encryptedB64 string) ([]byte, error) {
-	raw, err := base64.StdEncoding.DecodeString(encryptedB64)
-	if err != nil {
-		return nil, fmt.Errorf("invalid base64 payload: %w", err)
-	}
+// DecryptSlotBytes decrypts a raw XAES-256-GCM payload (nonce || ciphertext || tag) with AAD bound to clientID, slot, and version.
+func DecryptSlotBytes(encKey [32]byte, clientID string, slot uint32, version uint64, raw []byte) ([]byte, error) {
 	if len(raw) < minEncryptedLen {
 		return nil, errors.New("encrypted payload shorter than nonce + tag")
 	}
@@ -190,4 +186,13 @@ func DecryptSlot(encKey [32]byte, clientID string, slot uint32, version uint64, 
 		return nil, fmt.Errorf("aead decryption failed: %w", err)
 	}
 	return plaintext, nil
+}
+
+// DecryptSlot decrypts a base64-encoded XAES-256-GCM payload with AAD bound to clientID, slot, and version.
+func DecryptSlot(encKey [32]byte, clientID string, slot uint32, version uint64, encryptedB64 string) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(encryptedB64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid base64 payload: %w", err)
+	}
+	return DecryptSlotBytes(encKey, clientID, slot, version, raw)
 }

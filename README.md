@@ -132,7 +132,7 @@ All options can be passed as CLI flags or environment variables:
 | `--auth-window-secs`         | `CLOUDCOOKIE_AUTH_WINDOW_SECS`         | `300`                  | Allowed clock skew / request auth window in seconds                 |
 | `--enable-nonce-cache`       | `CLOUDCOOKIE_ENABLE_NONCE_CACHE`       | `false`                | Enable in-memory `(client_id, nonce)` replay cache                  |
 | `--max-body-bytes`           | `CLOUDCOOKIE_MAX_BODY_BYTES`           | `16777216`             | Maximum HTTP request body size in bytes (16 MiB)                    |
-| `--rate-limit-per-min`       | `CLOUDCOOKIE_RATE_LIMIT_PER_MIN`       | `120`                  | Maximum requests per minute per IP (`0` disables)                   |
+| `--rate-limit-per-min`       | `CLOUDCOOKIE_RATE_LIMIT_PER_MIN`       | `1000`                 | Maximum requests per minute per IP (`0` disables)                   |
 
 ### Build and Run CloudCookie server
 

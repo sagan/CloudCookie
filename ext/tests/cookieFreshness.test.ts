@@ -195,5 +195,22 @@ describe('cookieFreshness & selectSlotsForImportTab', () => {
       [1],
     );
     assert.equal(selfOnlyRes.latestSlotId, null);
+
+    // Self has not uploaded to server yet (absent from serverSlots), but has local cookies
+    const unuploadedServerSlots = new Map<number, ListSlotEntry>();
+    const selfUnuploadedRes = selectSlotsForImportTab({
+      visibleSlots,
+      cachedSlots: {},
+      serverSlots: unuploadedServerSlots,
+      currentSlot: 1,
+      mode: 'base_domain',
+      activeHostname: 'app.example.com',
+      selfDomains: ['example.com'],
+    });
+    assert.deepEqual(
+      selfUnuploadedRes.displayedSlots.map((s) => s.slot),
+      [1],
+    );
+    assert.equal(selfUnuploadedRes.latestSlotId, null);
   });
 });
