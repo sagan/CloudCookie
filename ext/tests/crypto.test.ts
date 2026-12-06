@@ -2,11 +2,18 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import {
+  COMPRESS_THRESHOLD_BYTES,
+  decodeSlotPlaintext,
   decryptSlot,
+  decryptSlotRawBytes,
   deriveKeys,
   encryptSlot,
+  encryptSlotRawBytes,
   generateRootKey,
+  gzipBytes,
+  isGzipBytes,
   isValidRootKey,
+  prepareSlotPlaintext,
   signSyncRequest,
 } from '../src/lib/crypto';
 
@@ -68,5 +75,49 @@ describe('CloudCookie v1 cryptography (PROTOCOL.md reference test vector)', () =
     assert.equal(key.length, 64);
     assert.ok(isValidRootKey(key));
     assert.ok(!isValidRootKey('not-a-key'));
+  });
+
+  it('leaves small JSON payloads uncompressed and decodes legacy uncompressed JSON', async () => {
+    const smallJson = JSON.stringify({ hello: 'world' });
+    assert.ok(smallJson.length < COMPRESS_THRESHOLD_BYTES);
+
+    const prepared = await prepareSlotPlaintext(smallJson);
+    assert.ok(!isGzipBytes(prepared));
+    assert.equal(await decodeSlotPlaintext(prepared), smallJson);
+  });
+
+  it('compresses large JSON payloads with gzip and round-trips through XAES-256-GCM', async () => {
+    const keys = deriveKeys(K_ROOT);
+    const largePayload = JSON.stringify({
+      cookies: {
+        'example.com': Array.from({ length: 20 }, (_, i) => ({
+          name: `cookie_${i}`,
+          value: 'abcdef0123456789'.repeat(4),
+          domain: '.example.com',
+          path: '/',
+          httpOnly: true,
+          secure: true,
+        })),
+      },
+    });
+    assert.ok(largePayload.length >= COMPRESS_THRESHOLD_BYTES);
+
+    const prepared = await prepareSlotPlaintext(largePayload);
+    assert.ok(isGzipBytes(prepared));
+    assert.ok(prepared.length < utf8ToBytes(largePayload).length);
+
+    const encrypted = encryptSlotRawBytes(keys.kEnc, keys.clientId, 1, 2, prepared);
+    const decryptedRaw = decryptSlotRawBytes(keys.kEnc, keys.clientId, 1, 2, encrypted);
+    const decoded = await decodeSlotPlaintext(decryptedRaw);
+    assert.equal(decoded, largePayload);
+  });
+
+  it('enforces max decompressed size limit to prevent decompression bombs', async () => {
+    const repetitive = utf8ToBytes('{"a":"' + 'x'.repeat(2048) + '"}');
+    const compressed = await gzipBytes(repetitive);
+    await assert.rejects(
+      () => decodeSlotPlaintext(compressed, 512),
+      /exceeds maximum size/,
+    );
   });
 });

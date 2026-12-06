@@ -1,6 +1,8 @@
 package cloudcookie
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -11,17 +13,19 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
 const (
-	protocolSalt    = "cloudcookie-v1"
-	infoAuthEd25519 = "client-auth-ed25519"
-	infoEncKey      = "e2e-xaes256gcm"
-	nonceLen        = 24
-	tagLen          = 16
-	minEncryptedLen = nonceLen + tagLen
-	emptySHA256Hex  = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	protocolSalt         = "cloudcookie-v1"
+	infoAuthEd25519      = "client-auth-ed25519"
+	infoEncKey           = "e2e-xaes256gcm"
+	nonceLen             = 24
+	tagLen               = 16
+	minEncryptedLen      = nonceLen + tagLen
+	maxDecompressedBytes = 64 * 1024 * 1024
+	emptySHA256Hex       = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 )
 
 // Keys holds the derived authentication keypair, client_id, and content encryption key.
@@ -157,7 +161,35 @@ func xaesDeriveSubkey(key [32]byte, nonce []byte) ([32]byte, [12]byte, error) {
 	return kx, n2, nil
 }
 
-// DecryptSlotBytes decrypts a raw XAES-256-GCM payload (nonce || ciphertext || tag) with AAD bound to clientID, slot, and version.
+// isGzipBytes reports whether data starts with the RFC 1952 gzip deflate magic header.
+func isGzipBytes(data []byte) bool {
+	return len(data) >= 3 && data[0] == 0x1f && data[1] == 0x8b && data[2] == 0x08
+}
+
+// decompressIfNeeded gunzips data when it carries the gzip magic header, enforcing maxBytes.
+func decompressIfNeeded(data []byte, maxBytes int64) ([]byte, error) {
+	if !isGzipBytes(data) {
+		return data, nil
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("gzip header: %w", err)
+	}
+	defer gz.Close()
+
+	limited := io.LimitReader(gz, maxBytes+1)
+	out, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, fmt.Errorf("gzip decompress: %w", err)
+	}
+	if int64(len(out)) > maxBytes {
+		return nil, fmt.Errorf("decompressed payload exceeds maximum size of %d bytes", maxBytes)
+	}
+	return out, nil
+}
+
+// DecryptSlotBytes decrypts a raw XAES-256-GCM payload (nonce || ciphertext || tag) with AAD bound to clientID, slot, and version,
+// and transparently decompresses gzip-encoded plaintext.
 func DecryptSlotBytes(encKey [32]byte, clientID string, slot uint32, version uint64, raw []byte) ([]byte, error) {
 	if len(raw) < minEncryptedLen {
 		return nil, errors.New("encrypted payload shorter than nonce + tag")
@@ -185,7 +217,7 @@ func DecryptSlotBytes(encKey [32]byte, clientID string, slot uint32, version uin
 	if err != nil {
 		return nil, fmt.Errorf("aead decryption failed: %w", err)
 	}
-	return plaintext, nil
+	return decompressIfNeeded(plaintext, maxDecompressedBytes)
 }
 
 // DecryptSlot decrypts a base64-encoded XAES-256-GCM payload with AAD bound to clientID, slot, and version.

@@ -12,6 +12,8 @@ const HKDF_SALT = utf8ToBytes('cloudcookie-v1');
 const HKDF_INFO_AUTH = utf8ToBytes('client-auth-ed25519');
 const HKDF_INFO_ENC = utf8ToBytes('e2e-xaes256gcm');
 const EMPTY_SHA256_HEX = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+export const COMPRESS_THRESHOLD_BYTES = 512;
+export const MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 
 export interface DerivedKeys {
   skAuth: Uint8Array;
@@ -121,12 +123,12 @@ export function base64Decode(b64: string): Uint8Array {
   return bytes;
 }
 
-export function encryptSlotBytes(
+export function encryptSlotRawBytes(
   kEnc: Uint8Array,
   clientId: string,
   slot: number,
   version: number,
-  plaintextUtf8: string,
+  plaintext: Uint8Array,
   nonceOverride?: Uint8Array,
 ): Uint8Array {
   const nonce = nonceOverride ? new Uint8Array(nonceOverride) : new Uint8Array(24);
@@ -141,10 +143,27 @@ export function encryptSlotBytes(
   const n2 = nonce.subarray(12, 24);
   const kx = deriveXaesKey(kEnc, n1);
   const aad = buildAad(clientId, slot, version);
-  const plaintext = utf8ToBytes(plaintextUtf8);
 
   const ciphertextAndTag = gcm(kx, n2, aad).encrypt(plaintext);
   return concatBytes(nonce, ciphertextAndTag);
+}
+
+export function encryptSlotBytes(
+  kEnc: Uint8Array,
+  clientId: string,
+  slot: number,
+  version: number,
+  plaintextUtf8: string,
+  nonceOverride?: Uint8Array,
+): Uint8Array {
+  return encryptSlotRawBytes(
+    kEnc,
+    clientId,
+    slot,
+    version,
+    utf8ToBytes(plaintextUtf8),
+    nonceOverride,
+  );
 }
 
 export function encryptSlot(
@@ -160,13 +179,13 @@ export function encryptSlot(
   );
 }
 
-export function decryptSlotBytes(
+export function decryptSlotRawBytes(
   kEnc: Uint8Array,
   clientId: string,
   slot: number,
   version: number,
   raw: Uint8Array,
-): string {
+): Uint8Array {
   if (raw.length < 40) {
     throw new Error('Encrypted payload is too short (minimum 40 bytes)');
   }
@@ -177,7 +196,17 @@ export function decryptSlotBytes(
   const kx = deriveXaesKey(kEnc, n1);
   const aad = buildAad(clientId, slot, version);
 
-  const plaintext = gcm(kx, n2, aad).decrypt(ciphertextAndTag);
+  return gcm(kx, n2, aad).decrypt(ciphertextAndTag);
+}
+
+export function decryptSlotBytes(
+  kEnc: Uint8Array,
+  clientId: string,
+  slot: number,
+  version: number,
+  raw: Uint8Array,
+): string {
+  const plaintext = decryptSlotRawBytes(kEnc, clientId, slot, version, raw);
   return new TextDecoder('utf-8', { fatal: true }).decode(plaintext);
 }
 
@@ -189,6 +218,79 @@ export function decryptSlot(
   encryptedBase64: string,
 ): string {
   return decryptSlotBytes(kEnc, clientId, slot, version, base64Decode(encryptedBase64));
+}
+
+export function isGzipBytes(bytes: Uint8Array): boolean {
+  return bytes.length >= 3 && bytes[0] === 0x1f && bytes[1] === 0x8b && bytes[2] === 0x08;
+}
+
+async function readStreamChunks(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes?: number,
+): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value && value.length > 0) {
+        total += value.length;
+        if (maxBytes !== undefined && total > maxBytes) {
+          await reader.cancel();
+          throw new Error(`Decompressed payload exceeds maximum size of ${maxBytes} bytes`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return concatBytes(...chunks);
+}
+
+export async function gzipBytes(input: Uint8Array): Promise<Uint8Array> {
+  const copy = new Uint8Array(input.byteLength);
+  copy.set(input);
+  const stream = new Blob([copy]).stream().pipeThrough(new CompressionStream('gzip'));
+  return readStreamChunks(stream);
+}
+
+export async function gunzipBytes(
+  input: Uint8Array,
+  maxBytes = MAX_DECOMPRESSED_BYTES,
+): Promise<Uint8Array> {
+  const copy = new Uint8Array(input.byteLength);
+  copy.set(input);
+  const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return readStreamChunks(stream, maxBytes);
+}
+
+export async function prepareSlotPlaintext(
+  plaintextUtf8: string,
+  compress = true,
+): Promise<Uint8Array> {
+  const raw = utf8ToBytes(plaintextUtf8);
+  if (!compress || raw.length < COMPRESS_THRESHOLD_BYTES) {
+    return raw;
+  }
+  const compressed = await gzipBytes(raw);
+  return compressed.length < raw.length ? compressed : raw;
+}
+
+export async function decodeSlotPlaintext(
+  plaintextBytes: Uint8Array,
+  maxDecompressedBytes = MAX_DECOMPRESSED_BYTES,
+): Promise<string> {
+  const bytes = isGzipBytes(plaintextBytes)
+    ? await gunzipBytes(plaintextBytes, maxDecompressedBytes)
+    : plaintextBytes;
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 }
 
 export function signSyncRequest(params: {

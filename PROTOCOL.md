@@ -48,7 +48,10 @@ Because `seed` and `K_enc` use distinct `info` contexts, `client_id` (`pk_auth`)
 
 ### 3. AEAD Encryption (XAES-256-GCM, 192-bit nonce)
 
-- **Plaintext**: UTF-8 JSON payload.
+- **Plaintext**: Either a raw UTF-8 JSON payload, or a gzip-compressed (RFC 1952) UTF-8 JSON payload.
+  - **Compression policy (encrypt)**: Clients SHOULD gzip-compress the UTF-8 JSON bytes when `raw_bytes.length >= 512` and `gzip(raw_bytes).length < raw_bytes.length`; otherwise, clients encrypt the raw UTF-8 JSON bytes directly.
+  - **Auto-detection (decrypt)**: Valid UTF-8 JSON (RFC 8259) never begins with `0x1F` (an ASCII control character) or `0x8B`. After AEAD decryption, clients inspect the leading bytes: if `plaintext.length >= 3` and `plaintext[0..3] == [0x1F, 0x8B, 0x08]`, decompress with gzip before UTF-8 decoding and JSON parsing (enforcing a decompressed size limit such as `64 MiB`); otherwise decode directly as UTF-8 JSON.
+  - **Backwards compatibility**: The server treats `encrypted` as an opaque blob and requires no changes. Updated clients transparently read both legacy uncompressed JSON and gzip-compressed payloads.
 - **Nonce**: 24 bytes (192 bits) generated freshly per encryption via CSPRNG.
 - **Per-nonce key derivation** (C2SP XAES-256-GCM):
   - Split `N` (24B) into `N1 = N[0..12]` and `N2 = N[12..24]`.
@@ -271,6 +274,7 @@ All `/admin/*` endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 - **Revocation vs. Deletion**: Admin `revoke` blocks `get`/`update`/`delete` without deleting stored blobs; re-approving the `client_id` restores access to existing data.
 - **Version Relabeling vs. Rollback**: Binding `version` into AAD prevents a compromised server from relabeling a ciphertext with a different version number. It does not prevent a malicious server from serving an older valid `(ciphertext, version)` pair to a stateless client; clients needing rollback protection should persist the highest `version` seen per slot locally.
 - **Server Limits**: Default server settings include `max_slot = 1023`, `max_pending = 1000`, `max_body_bytes = 16 MiB`, `rate_limit_per_min = 1000`, `auth_window_secs = 300`, `enable_nonce_cache = false`, and unlimited `max_slots_per_client` / `max_client_storage_bytes` (configurable via CLI flags / env vars).
+- **Compression Trade-offs**: Compressing plaintext before encryption reduces wire bandwidth and server disk usage, but `size_bytes` reflects compressed size. An adversary who can both inject controlled values into synced browser state *and* observe ciphertext sizes (e.g., a compromised server) could theoretically observe compression-ratio differences, though high-entropy secrets do not compress. Clients should also enforce a maximum decompressed plaintext size (e.g., `64 MiB`) to prevent memory exhaustion.
 
 ---
 

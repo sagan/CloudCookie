@@ -1,9 +1,12 @@
 package cloudcookie
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"testing"
 )
 
@@ -53,5 +56,58 @@ func TestProtocolReferenceVector(t *testing.T) {
 	msg := "cloudcookie-v1:update:" + keys.ClientID + ":1:0:1700000000:" + nonce + ":" + payloadHex
 	if !ed25519.Verify(keys.PublicKey, []byte(msg), sigBytes) {
 		t.Fatalf("ed25519.Verify failed")
+	}
+}
+
+func TestDecryptSlotGzipCompressed(t *testing.T) {
+	rootKey, err := ParseRootKey("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+	if err != nil {
+		t.Fatalf("ParseRootKey: %v", err)
+	}
+	keys, err := DeriveKeys(rootKey)
+	if err != nil {
+		t.Fatalf("DeriveKeys: %v", err)
+	}
+
+	wantJSON := `{"cookies":{"example.com":[{"name":"session","value":"` + strings.Repeat("abc123", 40) + `"}]}}`
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write([]byte(wantJSON)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+
+	encB64 := encryptForTest(t, keys.EncKey, keys.ClientID, 1, 3, buf.Bytes())
+	got, err := DecryptSlot(keys.EncKey, keys.ClientID, 1, 3, encB64)
+	if err != nil {
+		t.Fatalf("DecryptSlot gzip failed: %v", err)
+	}
+	if string(got) != wantJSON {
+		t.Fatalf("decompressed mismatch: got %q, want %q", string(got), wantJSON)
+	}
+}
+
+func TestDecompressIfNeededEnforcesLimit(t *testing.T) {
+	raw := []byte(`{"data":"` + strings.Repeat("x", 2048) + `"}`)
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(raw); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+
+	if _, err := decompressIfNeeded(buf.Bytes(), 512); err == nil {
+		t.Fatalf("expected error when decompressed payload exceeds limit")
+	}
+	got, err := decompressIfNeeded(buf.Bytes(), 4096)
+	if err != nil {
+		t.Fatalf("decompressIfNeeded within limit failed: %v", err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Fatalf("round-trip mismatch")
 	}
 }

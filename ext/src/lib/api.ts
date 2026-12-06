@@ -1,11 +1,13 @@
 import {
+  base64Decode,
   base64Encode,
-  decryptSlot,
-  decryptSlotBytes,
+  decodeSlotPlaintext,
+  decryptSlotRawBytes,
   deriveKeys,
   type DerivedKeys,
-  encryptSlotBytes,
+  encryptSlotRawBytes,
   generateRequestNonce,
+  prepareSlotPlaintext,
   signSyncRequest,
 } from './crypto';
 import type { ListSlotEntry, SyncAction } from './types';
@@ -397,14 +399,27 @@ export class CloudCookieClient {
     }
 
     // AAD must use locally derived clientId and requested slot
-    let plaintext: string;
+    let rawPlaintext: Uint8Array;
     if (res.encryptedBytes instanceof Uint8Array && res.encryptedBytes.length > 0) {
-      plaintext = decryptSlotBytes(this.keys.kEnc, this.clientId, slot, res.version, res.encryptedBytes);
+      rawPlaintext = decryptSlotRawBytes(
+        this.keys.kEnc,
+        this.clientId,
+        slot,
+        res.version,
+        res.encryptedBytes,
+      );
     } else if (typeof res.encrypted === 'string' && res.encrypted) {
-      plaintext = decryptSlot(this.keys.kEnc, this.clientId, slot, res.version, res.encrypted);
+      rawPlaintext = decryptSlotRawBytes(
+        this.keys.kEnc,
+        this.clientId,
+        slot,
+        res.version,
+        base64Decode(res.encrypted),
+      );
     } else {
       throw new ApiError(200, 'protocol_mismatch', 'Response encrypted payload is missing');
     }
+    const plaintext = await decodeSlotPlaintext(rawPlaintext);
     const data = JSON.parse(plaintext) as T;
 
     if (res.version > highestSeen) {
@@ -440,8 +455,14 @@ export class CloudCookieClient {
     }
 
     const nextVersion = expectedVersion + 1;
-    const plaintext = JSON.stringify(payload);
-    const encryptedBytes = encryptSlotBytes(this.keys.kEnc, this.clientId, slot, nextVersion, plaintext);
+    const plaintextBytes = await prepareSlotPlaintext(JSON.stringify(payload));
+    const encryptedBytes = encryptSlotRawBytes(
+      this.keys.kEnc,
+      this.clientId,
+      slot,
+      nextVersion,
+      plaintextBytes,
+    );
 
     const sendUpdate = async (useBinary: boolean) => {
       if (useBinary) {
